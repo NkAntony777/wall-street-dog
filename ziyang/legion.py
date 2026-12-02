@@ -96,7 +96,7 @@ def load_state() -> dict:
             print(f"[军团] legion.json 损坏（{type(e).__name__}），已隔离为 "
                   ".corrupt，按空起步（现役回退 DEFAULT_SQUAD）")
     return {"members": {}, "challengers": {}, "reviews": [],
-            "last_review": ""}
+            "last_review": "", "degraded": []}
 
 
 def _save_state(state: dict) -> None:
@@ -187,11 +187,29 @@ def review(force: bool = False, today: dt.date | None = None) -> SyncMsg:
 
     返回 SyncMsg（复审#5）：探码/明细拉取失败被记 skip 后评审照常完成，此前
     只返回普通摘要串 → daily_sync 无从得知，整体仍记 ok:true。
+
+    第四轮 P2（维护者 2026-12-02 复审，两项合并前必修）：
+    - P2-1 预取失败进降级清单：Top-10 挑战者预取（探码 + 明细 CSV）此前**完全
+      忽略 `_ensure_member_csv()` 的返回值**——成员已满、`_admit()` 根本不会被
+      调用时，失败不进 decisions → fails 为空 → review()/daily_tick() 返回
+      ok=True；缺失明细还让挑战者证据分归零、悄悄改变换血判断。现在预取失败
+      与 `_admit()` 失败共用同一去重台账（按（席位, 原因类型）只记一条）。
+    - P2-2 未解决的降级在重跑后仍可观测：降级原因持久化进 legion.json 的
+      `degraded`，同月重跑的早退分支据此继续返回 ok=False，不再改记成功；
+      下次评审无失败即清空，早退分支才回到 ok=True。
     """
     today = today or dt.date.today()
     state = load_state()
     month = today.strftime("%Y-%m")
     if not force and state.get("last_review") == month:
+        # 第四轮 P2-2：上轮评审留下**未解决的降级**时，早退不得改记成功——
+        # 否则同月/同日重跑会把 ok=False 洗成 ok=True，紫阳 degraded 不再
+        # 包含军团问题，sync_status.json 被覆盖成成功（降级就此消失）。
+        deg = state.get("degraded") or []
+        if deg:
+            reasons = "；".join(f"{d.get('seat')}：{d.get('reason')}" for d in deg)
+            return SyncMsg(f"军团评审：{month} 已评审（降级未解决）", ok=False,
+                           error=reasons)
         return SyncMsg(f"军团评审：{month} 已完成（跳过）", ok=True)
 
     ign = _zy_ignitions()
@@ -202,15 +220,43 @@ def review(force: bool = False, today: dt.date | None = None) -> SyncMsg:
         members = {n: {"code": v["code"]} for n, v in DEFAULT_SQUAD.items()}
     if not challengers:                    # 挑战者池种子：relay raw 非通道席位
         challengers = _seed_challengers(exclude=set(members))
+    # 决策与降级台账（第四轮 P2-1）：预取与 _admit() 共用同一台账，按
+    # （席位, 原因类型）去重——同一席位的同一失败只记一条，不重复计数。
+    decisions: list[dict] = []
+    degraded: dict[tuple[str, str], dict] = {}
+
+    def _degrade(seat: str, kind: str, reason: str) -> None:
+        """登记一条降级（预取失败 / 入册前置失败共用；同席位同原因只记一次）。"""
+        key = (seat, kind)
+        if key in degraded:
+            return
+        rec = {"date": today.isoformat(), "month": month, "action": "skip",
+               "seat": seat, "kind": kind, "reason": reason, "degraded": True}
+        degraded[key] = rec
+        decisions.append(rec)
+
+    def _resolve(seat: str) -> None:
+        """该席位的预取失败本轮已恢复（入册成功）→ 不计入未解决降级清单。"""
+        for k in [k for k in degraded if k[0] == seat]:
+            degraded.pop(k, None)
+
     # 挑战者证据就位：按 relay 频次 Top-10 探码+拉明细（一次性，结果持久化；
     # 无码/无档的挑战者证据分记 0，不参与换血判定——不 network 轰炸）
+    #
+    # 第四轮 P2-1：预取失败此前**完全被忽略**（_ensure_member_csv() 的返回值直接
+    # 丢弃）——成员已满时 _admit() 不会被调用，失败不进 decisions → fails 为空
+    # → review()/daily_tick() 返回 ok=True；缺失明细还会让挑战者证据分归零、
+    # 悄悄改变换血判断。现在预取失败与 _admit() 失败同样进结构化降级清单。
     top_c = sorted(challengers.items(),
                    key=lambda kv: -kv[1].get("relay_n", 0))[:10]
     for n, c in top_c:
         if not c.get("code"):
             c["code"] = probe_yyb_code(n, *_probe_sample(n))
-        if c.get("code"):
-            _ensure_member_csv(c["code"])
+            if not c.get("code"):
+                _degrade(n, "probe", "探码失败，留池待下月")
+                continue
+        if not _ensure_member_csv(c["code"]):
+            _degrade(n, "csv", "CSV 拉取失败，留池待下月")
 
     def _ev(code: str | None, incumbent: bool) -> dict:
         cofires = _seat_cofires(code, ign) if code else set()
@@ -225,7 +271,7 @@ def review(force: bool = False, today: dt.date | None = None) -> SyncMsg:
     ranked_m = sorted(ev_m.items(), key=key)
     ranked_c = sorted(ev_c.items(), key=key)
 
-    decisions, demoted, promoted = [], [], []
+    demoted, promoted = [], []
 
     def _admit(name, e):
         """挑战者入册前置：探码（无码）+ 查重（名异码同防重复入册）+ 拉明细。"""
@@ -233,9 +279,7 @@ def review(force: bool = False, today: dt.date | None = None) -> SyncMsg:
         if not code:
             code = probe_yyb_code(name, *_probe_sample(name))
         if not code:
-            decisions.append({"date": today.isoformat(), "action": "skip",
-                              "seat": name, "reason": "探码失败，留池待下月",
-                              "degraded": True})
+            _degrade(name, "probe", "探码失败，留池待下月")
             return None
         if code in {m.get("code") for m in members.values()}:
             decisions.append({"date": today.isoformat(), "action": "skip",
@@ -246,10 +290,9 @@ def review(force: bool = False, today: dt.date | None = None) -> SyncMsg:
                               "seat": name, "reason": "通道型/量化散户，政策剔除"})
             return None
         if not _ensure_member_csv(code):
-            decisions.append({"date": today.isoformat(), "action": "skip",
-                              "seat": name, "reason": "CSV 拉取失败，留池待下月",
-                              "degraded": True})
+            _degrade(name, "csv", "CSV 拉取失败，留池待下月")
             return None
+        _resolve(name)                 # 预取失败本轮已恢复 → 不算未解决降级
         return code
 
     # ① 空位补齐：成员不足定额时按证据分直接晋升（补位≠置换，无稳定条款）
@@ -311,8 +354,12 @@ def review(force: bool = False, today: dt.date | None = None) -> SyncMsg:
     for n, c in challengers.items():
         c["evidence"] = _ev(c.get("code"), False)
 
+    # 未解决降级清单（第四轮 P2-2）：持久化进 legion.json，重跑后仍可观测；
+    # 本轮无失败即清空（降级已恢复 → 早退分支可回到 ok=True）。
+    fails = [f"{d.get('seat')}：{d.get('reason')}" for d in degraded.values()]
     state.update({"members": members, "challengers": challengers,
                   "last_review": month, "member_n": MEMBER_N,
+                  "degraded": list(degraded.values()),
                   "policy": {"half_life_days": HALF_LIFE,
                              "hysteresis": HYSTERESIS,
                              "evidence_window_days": EVIDENCE_WINDOW}})
@@ -322,8 +369,6 @@ def review(force: bool = False, today: dt.date | None = None) -> SyncMsg:
     pm = "、".join(n for n, _ in promoted) or "无"
     dm = "、".join(demoted) or "无"
     summary = f"军团重排[{month}]：晋升 {pm}｜降出 {dm}｜成员 {len(members)}/{MEMBER_N}"
-    fails = [f"{d.get('seat')}：{d.get('reason')}" for d in decisions
-             if d.get("degraded")]
     if fails:
         return SyncMsg(summary, ok=False, error="；".join(fails))
     return SyncMsg(summary, ok=True)
@@ -422,6 +467,11 @@ def report() -> str:
     if ch:
         lines.append(f"挑战者池（{len(ch)}）："
                      + "、".join(sorted(ch)[:6]) + ("…" if len(ch) > 6 else ""))
+    deg = st.get("degraded") or []          # 未解决降级（第四轮 P2-2 持久化）
+    if deg:
+        lines.append(f"未解决降级（{len(deg)}）："
+                     + "、".join(f"{d.get('seat')}（{d.get('reason')}）"
+                                for d in deg))
     for d in (st.get("reviews") or [])[-6:]:
         lines.append(f"  [{d.get('date')}] {d.get('action')} {d.get('seat')} "
                      f"({str(d.get('reason', ''))[:44]})")

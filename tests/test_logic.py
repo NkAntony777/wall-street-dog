@@ -6288,6 +6288,164 @@ def test_ziyang_internal_degradation_and_empty_calendar():
     print("PASS ziyang internal degradation and empty calendar")
 
 
+def test_legion_prefetch_failure_enters_degraded_list():
+    """预取失败必须进结构化降级清单（第四轮 P2-1）。
+
+    此前 review() 预取 Top-10 挑战者明细时调用 _ensure_member_csv() 却**完全
+    忽略返回值**：成员已满（_admit() 根本不会被调用）时失败不进 decisions →
+    fails 为空 → review()/daily_tick() 返回 ok=True；缺失明细还让挑战者证据分
+    归零、悄悄改变换血判断。现在预取失败与 _admit() 失败共用同一去重台账
+    （按（席位, 原因类型）只记一条）。
+    """
+    from unittest import mock
+
+    import ziyang.legion as ZG
+    from syncmsg import SyncMsg
+
+    d = dt.date.today()
+    ign = pd.DataFrame(columns=["交易日期", "股票代码", "d1"])
+
+    def _seed(members):
+        """真实落盘 legion.json（走真实 save/load 路径，不 mock 状态读写）。"""
+        os.makedirs(os.path.dirname(ZG.legion_json()), exist_ok=True)
+        st = {"members": members,
+              "challengers": {"测试盟友甲": {"code": "10000099", "relay_n": 9}},
+              "last_review": "", "reviews": []}
+        with open(ZG.legion_json(), "w", encoding="utf-8") as f:
+            json.dump(st, f, ensure_ascii=False)
+        return st
+
+    with mock.patch.object(ZG, "_zy_ignitions", return_value=ign), \
+         mock.patch.object(ZG, "_ensure_member_csv", return_value=False) as mcsv, \
+         mock.patch.object(ZG, "probe_yyb_code", return_value=None):
+        # 场景 A：成员已满（5/5）→ 空位补齐与置换都不触发，_admit() 不会被调用
+        _seed({f"在任{i}": {"code": f"1000000{i}"} for i in range(1, 6)})
+        r = ZG.review(today=d)
+        assert isinstance(r, SyncMsg) and r.ok is False, f"预取失败仍记成功: {r}"
+        assert "CSV 拉取失败" in (r.error or ""), r.error
+        assert "测试盟友甲" in (r.error or ""), r.error
+        assert (r.error or "").count("测试盟友甲") == 1, r.error
+        assert "成员 5/5" in str(r), str(r)      # 摘要仍是满员，但不得因此记成功
+        assert mcsv.called, "预取应尝试拉挑战者明细 CSV"
+        with open(ZG.legion_json(), encoding="utf-8") as f:
+            st = json.load(f)
+        deg = st.get("degraded") or []
+        assert len(deg) == 1, deg
+        assert deg[0]["seat"] == "测试盟友甲" and deg[0]["kind"] == "csv", deg
+        acts = [x.get("action") for x in (st.get("reviews") or [])]
+        assert "promote" not in acts and "swap" not in acts, acts  # 已满 → 无需 admit
+
+        # 场景 B：成员未满 → 预取与 _admit() 都失败，同一席位同一原因只记一条
+        _seed({f"在任{i}": {"code": f"1000000{i}"} for i in range(1, 5)})
+        r2 = ZG.review(today=d, force=True)
+        assert r2.ok is False, r2
+        assert (r2.error or "").count("测试盟友甲") == 1, \
+            f"预取失败与 admit 失败须去重: {r2.error}"
+        with open(ZG.legion_json(), encoding="utf-8") as f:
+            st2 = json.load(f)
+        assert len(st2.get("degraded") or []) == 1, st2.get("degraded")
+    print("PASS legion prefetch failure enters degraded list")
+
+
+def test_legion_rerun_keeps_unresolved_degradation():
+    """连续两次评审：未解决的降级不得在重跑时被改记成成功（第四轮 P2-2）。
+
+    此前首次评审探码/CSV 失败后仍无条件写入 last_review=month 并返回 ok=False；
+    同日或同月再次 daily_sync 时 review() 直接早退返回 ok=True，紫阳 degraded
+    不再包含军团问题，sync_status.json 被覆盖成成功（降级就此消失）。现在降级
+    原因持久化进 legion.json，重跑的早退分支继续返回 ok=False。
+    """
+    import tempfile
+    import types
+    from unittest import mock
+
+    import pipeline as PL
+    import ziyang.legion as ZG
+    from syncmsg import SyncMsg
+
+    d = dt.date.today()
+    month = d.strftime("%Y-%m")
+    ign = pd.DataFrame(columns=["交易日期", "股票代码", "d1"])
+    os.makedirs(os.path.dirname(ZG.legion_json()), exist_ok=True)
+    with open(ZG.legion_json(), "w", encoding="utf-8") as f:
+        json.dump({"members": {f"在任{i}": {"code": f"1000000{i}"} for i in range(1, 5)},
+                   "challengers": {"测试盟友甲": {"code": "10000099", "relay_n": 9}},
+                   "last_review": "", "reviews": []}, f, ensure_ascii=False)
+
+    with mock.patch.object(ZG, "_zy_ignitions", return_value=ign), \
+         mock.patch.object(ZG, "_ensure_member_csv", return_value=False):
+        # ① 首次评审失败：真实 save/load（不 mock load_state/_save_state）
+        r1 = ZG.review(today=d)
+        assert isinstance(r1, SyncMsg) and r1.ok is False, r1
+        assert "CSV 拉取失败" in (r1.error or ""), r1.error
+        with open(ZG.legion_json(), encoding="utf-8") as f:
+            st = json.load(f)
+        assert st.get("last_review") == month, st.get("last_review")
+        deg = st.get("degraded") or []
+        assert deg and deg[0]["seat"] == "测试盟友甲", deg
+
+        # ② 同月重跑：不得被改记成成功
+        r2 = ZG.review(today=d)
+        assert isinstance(r2, SyncMsg) and r2.ok is False, f"重跑被改记成成功: {r2}"
+        assert "CSV 拉取失败" in (r2.error or ""), r2.error
+        assert "已完成（跳过）" not in str(r2), str(r2)
+
+        # ③ sync_status.json 不得被覆盖成成功（真实 pipeline 落盘路径）
+        fake = types.ModuleType("__fake_legion_sync__")
+        fake.daily_sync = lambda td, **kw: ZG.daily_tick()
+        sys.modules[fake.__name__] = fake
+        keep = PL._BYPASS_MODULES
+        PL._BYPASS_MODULES = (("军团", fake.__name__, False),)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                for _ in range(2):
+                    PL.sync_bypass_modules(d, out_dir=td)
+                    with open(os.path.join(td, "sync_status.json"), encoding="utf-8") as f:
+                        sst = json.load(f)
+                    assert sst["modules"][fake.__name__]["ok"] is False, sst
+                    assert sst["modules"][fake.__name__].get("error"), sst
+        finally:
+            PL._BYPASS_MODULES = keep
+            sys.modules.pop(fake.__name__, None)
+    print("PASS legion rerun keeps unresolved degradation")
+
+
+def test_history_pool_backfill_commits_result():
+    """历史池补录（spot=None + 历史池接口可用）必须照常提交结果（第四轮非阻塞项）。
+
+    维护者指出该分支缺专门回归测试：_run_day 里 spot is None 且 trade_date <
+    latest 时走 fetch_history_pool_candidates 补录，成功后仍须 save_result
+    （partial 不提交的口径只针对 attrs['partial'] 的缺行快照，与此无关）。
+    """
+    import tempfile
+    from unittest import mock
+
+    import cache_store as CS
+    import pipeline as PL
+
+    d = dt.date(2026, 12, 1)
+    latest = d + dt.timedelta(days=1)
+    cands = [{"code": "600001", "name": "甲一"}]
+    with tempfile.TemporaryDirectory() as td, \
+         mock.patch.object(PL, "acquire_spot", return_value=None), \
+         mock.patch.object(data_source, "fetch_history_pool_candidates",
+                           return_value=(cands, {"600001": {"zt_status": "封板"}})), \
+         mock.patch.object(PL, "analyze_all",
+                           return_value=([{"code": "600001", "marker": "hist"}], [])), \
+         mock.patch.object(PL, "doctor_check", return_value=[]), \
+         mock.patch.object(cache_store, "save_result",
+                           wraps=cache_store.save_result) as spy:
+        res, skipped, got_cands, ctx = PL.run_day(d, latest, td, workers=1,
+                                                   refresh=True, calendar=[])
+        assert spy.called, "历史池补录成功后必须提交结果主文件"
+        assert res and res[0]["marker"] == "hist", res
+        assert got_cands == cands, got_cands
+        CS._MEMO.clear()
+        got = CS.load(td, d)
+        assert got.get("results") and got["results"][0]["marker"] == "hist", got
+    print("PASS history pool backfill commits result")
+
+
 def test_run_daily_batch_aggregates_exit_code():
     """run_daily.bat 必须汇总三步退出码（复审#7/#6 真实批处理入口）。
 
@@ -6947,6 +7105,9 @@ if __name__ == "__main__":
     test_sync_status_structured_failure()
     test_ziyang_auction_degraded_sync_status()
     test_ziyang_internal_degradation_and_empty_calendar()
+    test_legion_prefetch_failure_enters_degraded_list()
+    test_legion_rerun_keeps_unresolved_degradation()
+    test_history_pool_backfill_commits_result()
     test_run_daily_batch_aggregates_exit_code()
     test_prune_spares_fresh_tmp()
     test_report_write_failure_propagates()
