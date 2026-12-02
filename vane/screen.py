@@ -171,21 +171,20 @@ def build_rows(trade_date: dt.date, window: int = C.WINDOW) -> dict:
         zt_by_day[iso] = {r["code"]: r for r in rows}
     today_iso = cal_str[-1]
     today_pool = zt_by_day.get(today_iso)
-    if today_pool is None and today_iso in empty_pool_days:
-        # 当日合法空池（复审#3）：上游明确答复今日无板 → 无候选是真实观测，
-        # 不是「拉取失败」。按空名单照常登记（主报告区块渲染「如实空缺」）。
-        print(f"  [提示] {today_iso} 涨停池上游答复合法空池——今日无候选，如实登记空名单")
-        today_pool = {}
+    if today_pool is None:
+        # 当日池取不到（含上游答复合法空池 raw==[]）→ 结构化 error 放弃登记。
+        # 复审#3 明确：今日空池「已有结构化 error 并放弃登记」是既定口径，本条
+        # 只针对历史日非空坏格式。当日若改登记空名单，会在 regen_same_day=True
+        # 下抹掉当日早先登记（ledger.register picks=[]），故保持放弃。
+        return {"error": f"{today_iso} 涨停池拉取失败，本次筛选放弃（明日重跑）",
+                "miss_days": miss_days, "fail_days": fail_days,
+                "nodata_days": nodata_days, "empty_pool_days": empty_pool_days}
     if fail_days:
         # 窗口内某日**取数失败**（断连/格式漂移，可重试）→ 本轮板数 B 可能被
         # 低估，真 4/5 板股会因此不进候选；台账一经写入不得改写（事后无法
         # 补记）→ 与「当日池取不到」同款处理：整体放弃当日登记，缺日留痕。
         return {"error": (f"窗口内涨停池取数失败（{'、'.join(fail_days)}）——"
                           f"本轮板数可能被低估，本次筛选放弃、不登记（可重试）"),
-                "miss_days": miss_days, "fail_days": fail_days,
-                "nodata_days": nodata_days, "empty_pool_days": empty_pool_days}
-    if today_pool is None:
-        return {"error": f"{today_iso} 涨停池拉取失败，本次筛选放弃（明日重跑）",
                 "miss_days": miss_days, "fail_days": fail_days,
                 "nodata_days": nodata_days, "empty_pool_days": empty_pool_days}
     # 本地换手库：把已经拿到的换手率存下来（涨停池各行 + 当日全市场快照，都是

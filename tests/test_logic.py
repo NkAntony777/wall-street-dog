@@ -5540,7 +5540,10 @@ def test_vane_pool_parse_failure_is_not_empty_pool():
 
     此前该情形与「合法空池」混记 empty_pool_days、不计缺日 → 板数 B 被低估，
     真 4/5 板股不进候选、永久漏记不可改写的台账。只有 raw == [] 才是合法
-    空池；当日合法空池也不得误报「拉取失败」，按空名单如实登记。
+    空池（历史日记 empty_pool_days、不计缺日）。当日池取不到（含合法空池）
+    沿用既定口径：结构化 error 放弃登记——复审#3 明确「今日空池已有结构化
+    error 并放弃登记，本条仅针对历史日非空坏格式」；当日若改登记空名单，会在
+    ledger.register(regen_same_day=True, picks=[]) 下抹掉当日早先登记。
     """
     import vane.screen as VS
     dates = [dt.date(2026, 11, x) for x in range(9, 14)]
@@ -5572,14 +5575,16 @@ def test_vane_pool_parse_failure_is_not_empty_pool():
         assert bad_day in built["fail_days"], built
         assert bad_day in built["miss_days"], built
         assert bad_day not in built["empty_pool_days"], built
-        # ② 当日 raw == []：合法空池 → 空名单、无 error、不计缺日
+        # ② 当日 raw == []：合法空池仍记 empty_pool_days（不计缺日/故障），
+        #    但当日池取不到 → 结构化 error 放弃登记（复审#3 既定口径；不得
+        #    登记空名单，否则 regen_same_day=True 会抹掉当日早先登记）
         ymd[bad_day.replace("-", "")] = [raw("600001", "甲一", 3)]
         ymd[today_ymd] = []
         built = VS.build_rows(today)
-        assert not built.get("error"), built
-        assert built["rows"] == [], built
+        assert built.get("error"), built
         assert iso[4] in built["empty_pool_days"], built
         assert iso[4] not in built["miss_days"], built
+        assert iso[4] not in built["fail_days"], built
     finally:
         (VS.pool_raw, VS.parse_pool, VS.trade_calendar, VS.pool_status,
          VS._window_days) = keep
