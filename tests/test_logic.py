@@ -6410,6 +6410,174 @@ def test_legion_rerun_keeps_unresolved_degradation():
     print("PASS legion rerun keeps unresolved degradation")
 
 
+def test_legion_full_rerun_keeps_unverified_old_degradation():
+    """完整重跑不得清空「本轮未复验」的旧降级（第五轮 P1-1）。
+
+    维护者实测：某挑战者首轮因不在 Top-10、只在空位补齐池中被 _admit() 调用
+    而失败（降级进台账），随后空位被其他挑战者补齐；下次 force=True 或跨月
+    完整评审时该席位仍不在 Top-10 且成员已满 → 本轮既不预取也不 _admit()，
+    旧降级却因「每轮从空 dict 无条件覆盖台账」被清空 → 返回 ok=True（洗状态）。
+
+    现在台账按（席位, 原因类型）**继承**：只有本轮实际复验成功/恢复的条目才
+    清除；本轮没碰到的旧降级必须原样保留，评审继续返回 ok=False。
+    """
+    from unittest import mock
+
+    import ziyang.legion as ZG
+    from syncmsg import SyncMsg
+
+    d = dt.date.today()
+    ign = pd.DataFrame(columns=["交易日期", "股票代码", "d1"])
+    A_CODE = "10000099"
+
+    def _challengers():
+        """12 个挑战者：盟友00 的 relay_n 最低（不在 Top-10 预取范围），
+        名字序也最前（空位补齐时第一个被 _admit()）。"""
+        out = {}
+        for i in range(12):
+            code = A_CODE if i == 0 else f"100001{i:02d}"
+            out[f"盟友{i:02d}"] = {"code": code, "relay_n": i}
+        return out
+
+    def _seed():
+        os.makedirs(os.path.dirname(ZG.legion_json()), exist_ok=True)
+        st = {"members": {f"在任{i}": {"code": f"1000000{i}"}
+                           for i in range(1, 5)},
+              "challengers": _challengers(), "last_review": "", "reviews": []}
+        with open(ZG.legion_json(), "w", encoding="utf-8") as f:
+            json.dump(st, f, ensure_ascii=False)
+
+    def _csv_ok(code):
+        return code != A_CODE            # 盟友00 的明细始终拉不到
+
+    with mock.patch.object(ZG, "_zy_ignitions", return_value=ign), \
+         mock.patch.object(ZG, "_ensure_member_csv", side_effect=_csv_ok), \
+         mock.patch.object(ZG, "probe_yyb_code", return_value=None):
+        # ① 首轮：成员 4/5 → 空位补齐 → 盟友00 第一个被 _admit() 且明细失败
+        _seed()
+        r1 = ZG.review(today=d)
+        assert isinstance(r1, SyncMsg) and r1.ok is False, r1
+        assert "盟友00" in (r1.error or ""), r1.error
+        with open(ZG.legion_json(), encoding="utf-8") as f:
+            st = json.load(f)
+        deg = st.get("degraded") or []
+        assert [x["seat"] for x in deg] == ["盟友00"], deg
+        assert deg[0]["kind"] == "csv", deg
+        assert len(st["members"]) == 5, st["members"]      # 空位被其他挑战者补齐
+        assert "盟友00" not in st["members"], st["members"]
+
+        # ② 同月强制重跑（完整重跑）：盟友00 仍不在 Top-10、成员已满 → 本轮既不
+        #    预取也不入册 → 未复验的旧降级必须保留，且仍不得记成功
+        r2 = ZG.review(today=d, force=True)
+        assert isinstance(r2, SyncMsg) and r2.ok is False, \
+            f"未复验的旧降级被洗成成功: {r2}"
+        assert "盟友00" in (r2.error or ""), r2.error
+        with open(ZG.legion_json(), encoding="utf-8") as f:
+            st2 = json.load(f)
+        deg2 = st2.get("degraded") or []
+        assert [x["seat"] for x in deg2] == ["盟友00"], deg2
+    print("PASS legion full rerun keeps unverified old degradation")
+
+
+def test_legion_v5_state_migration_first_early_return():
+    """v5 旧状态升级到 v6 后，首次同月早退不得洗成功（第五轮 P1-2）。
+
+    v5 失败评审只写 last_review=month 与带 degraded:true 的 reviews 留痕，
+    **没有顶层 degraded 台账**；v6 加载旧文件后原样返回，同月非强制早退只读
+    不存在的顶层字段 → 直接 ok=True：部署新 head 后首次及后续同月正常运行
+    都会丢失旧降级信号。
+
+    现在 v6 从旧 reviews 留痕迁移还原未解决降级（补顶层台账），首次早退与
+    daily_tick() 都返回 ok=False。
+    """
+    from unittest import mock
+
+    import ziyang.legion as ZG
+    from syncmsg import SyncMsg
+
+    d = dt.date.today()
+    month = d.strftime("%Y-%m")
+    ign = pd.DataFrame(columns=["交易日期", "股票代码", "d1"])
+    os.makedirs(os.path.dirname(ZG.legion_json()), exist_ok=True)
+    # v5 形状的状态文件：有 last_review + reviews 留痕，**没有**顶层 degraded
+    v5_state = {
+        "members": {f"在任{i}": {"code": f"1000000{i}"} for i in range(1, 6)},
+        "challengers": {"测试盟友甲": {"code": "10000099", "relay_n": 9}},
+        "last_review": month,
+        "reviews": [{"date": d.isoformat(), "action": "skip",
+                     "seat": "测试盟友甲", "reason": "CSV 拉取失败，留池待下月",
+                     "degraded": True}],
+    }
+    with open(ZG.legion_json(), "w", encoding="utf-8") as f:
+        json.dump(v5_state, f, ensure_ascii=False)
+
+    with mock.patch.object(ZG, "_zy_ignitions", return_value=ign), \
+         mock.patch.object(ZG, "_ensure_member_csv", return_value=True), \
+         mock.patch.object(ZG, "probe_yyb_code", return_value=None):
+        # ① 首次同月早退：不得洗成功
+        r = ZG.review(today=d)
+        assert isinstance(r, SyncMsg) and r.ok is False, \
+            f"旧状态首次早退被洗成成功: {r}"
+        assert "测试盟友甲" in (r.error or ""), r.error
+        # ② daily_tick()（生产主路径）同样不得记成功
+        r2 = ZG.daily_tick()
+        assert isinstance(r2, SyncMsg) and r2.ok is False, \
+            f"旧状态 daily_tick 被洗成成功: {r2}"
+        assert "测试盟友甲" in (r2.error or ""), r2.error
+
+    # ③ 迁移落盘：顶层台账补齐（后续运行直接读台账，不必再靠留痕还原）
+    with open(ZG.legion_json(), encoding="utf-8") as f:
+        st = json.load(f)
+    deg = st.get("degraded") or []
+    assert [x["seat"] for x in deg] == ["测试盟友甲"], deg
+    print("PASS legion v5 state migration first early return")
+
+
+def test_legion_probe_recovery_clears_probe_degradation():
+    """探码恢复时先清除该席位的 probe 降级（第五轮非阻塞项）。
+
+    预取探码失败后，若同轮 _admit() 探码成功但明细 CSV 仍失败，错误摘要不应
+    同时出现 probe 与 csv 两条原因（仍须保持 ok=False）。
+    """
+    from unittest import mock
+
+    import ziyang.legion as ZG
+    from syncmsg import SyncMsg
+
+    d = dt.date.today()
+    ign = pd.DataFrame(columns=["交易日期", "股票代码", "d1"])
+    os.makedirs(os.path.dirname(ZG.legion_json()), exist_ok=True)
+    st = {"members": {f"在任{i}": {"code": f"1000000{i}"}
+                       for i in range(1, 5)},
+          "challengers": {"盟友A": {"code": None, "relay_n": 9},
+                          "盟友B": {"code": "10000102", "relay_n": 8}},
+          "last_review": "", "reviews": []}
+    with open(ZG.legion_json(), "w", encoding="utf-8") as f:
+        json.dump(st, f, ensure_ascii=False)
+
+    def _csv_ok(code):
+        return code != "10000099"         # 盟友A 探码后拿到的码，明细仍拉不到
+
+    # 探码：第一次（Top-10 预取）失败，第二次（_admit 入册前置）成功
+    with mock.patch.object(ZG, "_zy_ignitions", return_value=ign), \
+         mock.patch.object(ZG, "probe_yyb_code",
+                           side_effect=[None, "10000099"]), \
+         mock.patch.object(ZG, "_ensure_member_csv", side_effect=_csv_ok):
+        r = ZG.review(today=d)
+        assert isinstance(r, SyncMsg) and r.ok is False, r
+        err = r.error or ""
+        assert "盟友A" in err, err
+        assert "CSV 拉取失败" in err, err
+        assert "探码失败" not in err, f"探码已恢复，不应仍留在摘要里: {err}"
+        assert err.count("盟友A") == 1, err
+        with open(ZG.legion_json(), encoding="utf-8") as f:
+            st2 = json.load(f)
+        deg = st2.get("degraded") or []
+        assert len(deg) == 1, deg
+        assert deg[0]["seat"] == "盟友A" and deg[0]["kind"] == "csv", deg
+    print("PASS legion probe recovery clears probe degradation")
+
+
 def test_history_pool_backfill_commits_result():
     """历史池补录（spot=None + 历史池接口可用）必须照常提交结果（第四轮非阻塞项）。
 
@@ -7107,6 +7275,9 @@ if __name__ == "__main__":
     test_ziyang_internal_degradation_and_empty_calendar()
     test_legion_prefetch_failure_enters_degraded_list()
     test_legion_rerun_keeps_unresolved_degradation()
+    test_legion_full_rerun_keeps_unverified_old_degradation()
+    test_legion_v5_state_migration_first_early_return()
+    test_legion_probe_recovery_clears_probe_degradation()
     test_history_pool_backfill_commits_result()
     test_run_daily_batch_aggregates_exit_code()
     test_prune_spares_fresh_tmp()
