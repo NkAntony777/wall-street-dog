@@ -34,6 +34,7 @@ import os
 
 import fstore
 import pandas as pd
+from syncmsg import SyncMsg
 
 from . import config as C
 from .seatdata import probe_yyb_code
@@ -178,17 +179,20 @@ def _ensure_member_csv(code: str) -> bool:
 
 
 # ---------------------------------------------------------------- 评审
-def review(force: bool = False, today: dt.date | None = None) -> str:
+def review(force: bool = False, today: dt.date | None = None) -> SyncMsg:
     """月度军团重排（每月首个 daily_sync 自动触发；force=True 手动）。
 
     在任 5 席 + 挑战者池（relay raw 非通道席位，yyb 探码入池）统一按滚动
     证据分排序；在任稳定条款（HYSTERESIS）防换血震荡；决策与依据全量留痕。
+
+    返回 SyncMsg（复审#5）：探码/明细拉取失败被记 skip 后评审照常完成，此前
+    只返回普通摘要串 → daily_sync 无从得知，整体仍记 ok:true。
     """
     today = today or dt.date.today()
     state = load_state()
     month = today.strftime("%Y-%m")
     if not force and state.get("last_review") == month:
-        return f"军团评审：{month} 已完成（跳过）"
+        return SyncMsg(f"军团评审：{month} 已完成（跳过）", ok=True)
 
     ign = _zy_ignitions()
     members = dict(state.get("members") or {})
@@ -230,7 +234,8 @@ def review(force: bool = False, today: dt.date | None = None) -> str:
             code = probe_yyb_code(name, *_probe_sample(name))
         if not code:
             decisions.append({"date": today.isoformat(), "action": "skip",
-                              "seat": name, "reason": "探码失败，留池待下月"})
+                              "seat": name, "reason": "探码失败，留池待下月",
+                              "degraded": True})
             return None
         if code in {m.get("code") for m in members.values()}:
             decisions.append({"date": today.isoformat(), "action": "skip",
@@ -242,7 +247,8 @@ def review(force: bool = False, today: dt.date | None = None) -> str:
             return None
         if not _ensure_member_csv(code):
             decisions.append({"date": today.isoformat(), "action": "skip",
-                              "seat": name, "reason": "CSV 拉取失败，留池待下月"})
+                              "seat": name, "reason": "CSV 拉取失败，留池待下月",
+                              "degraded": True})
             return None
         return code
 
@@ -315,7 +321,12 @@ def review(force: bool = False, today: dt.date | None = None) -> str:
 
     pm = "、".join(n for n, _ in promoted) or "无"
     dm = "、".join(demoted) or "无"
-    return f"军团重排[{month}]：晋升 {pm}｜降出 {dm}｜成员 {len(members)}/{MEMBER_N}"
+    summary = f"军团重排[{month}]：晋升 {pm}｜降出 {dm}｜成员 {len(members)}/{MEMBER_N}"
+    fails = [f"{d.get('seat')}：{d.get('reason')}" for d in decisions
+             if d.get("degraded")]
+    if fails:
+        return SyncMsg(summary, ok=False, error="；".join(fails))
+    return SyncMsg(summary, ok=True)
 
 
 def _probe_sample(name: str) -> tuple[str, str]:
@@ -388,9 +399,14 @@ def seat_weights() -> dict[str, float]:
     return weights
 
 
-def daily_tick() -> str:
-    """daily_sync 挂点：月边界自动评审（当月已评即跳过）；其余日只读。"""
-    return f"军团tick：{review()}"
+def daily_tick() -> SyncMsg:
+    """daily_sync 挂点：月边界自动评审（当月已评即跳过）；其余日只读。
+
+    评审内部的降级（探码/明细拉取失败）随 SyncMsg 外传，不再被摘要串吞掉。
+    """
+    r = review()
+    return SyncMsg(f"军团tick：{r}", ok=bool(getattr(r, "ok", True)),
+                   error=getattr(r, "error", None))
 
 
 def report() -> str:

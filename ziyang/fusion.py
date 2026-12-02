@@ -92,15 +92,18 @@ def _dedupe_net_buys(csv: str) -> pd.DataFrame:
              & (g["交易日期"] >= _SINCE)]
 
 
-def ensure_partner_trades() -> None:
+def ensure_partner_trades() -> list[str]:
     """军团席位明细落盘（幂等：判据=数据末日期≥最近已收盘交易日——路线图#2，
     旧判据「文件存在即跳过」使 +0.6 共击先验的 20 日记忆窗常态盲窗 3~8 天）。
 
     拉取后判空不落盘（与 update_seat_trades 同纪律），失败打印不静默。
+    返回**降级原因清单**（复审#5）：单成员失败后继续是对的（不阻断其余席位），
+    但此前只 print 不外传，daily_sync 无从得知 → 整体仍记 ok:true。
     """
     os.makedirs(partner_dir(), exist_ok=True)
     from .seatdata import last_trade_date
     lt = last_trade_date().isoformat()
+    fails: list[str] = []
     for name, s in active_squad().items():
         if s["csv"] is None:
             continue
@@ -122,10 +125,13 @@ def ensure_partner_trades() -> None:
                 df = ak.stock_lhb_yyb_detail_em(symbol=s["code"])
             if df is None or not len(df):
                 print(f"[军团] {name} 拉取为空，保留旧档")
+                fails.append(f"{name} 明细为空")
                 continue
             fstore.write_dataframe_csv(path, df)
         except Exception as e:                      # noqa: BLE001
             print(f"[军团] {name} 刷新失败（{type(e).__name__}），沿用旧档")
+            fails.append(f"{name} 刷新失败（{type(e).__name__}）")
+    return fails
 
 
 def squad_keys() -> dict[tuple, list[str]]:

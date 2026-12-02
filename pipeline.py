@@ -57,7 +57,10 @@ def sync_bypass_modules(trade_date: dt.date, calendar=None,
     for tag, mod_name, wants_cal in _BYPASS_MODULES:
         try:
             mod = importlib.import_module(mod_name)
-            kw = {"calendar": calendar} if (wants_cal and calendar) else {}
+            # 显式空日历也要下传（复审#5）：`if calendar` 会把 calendar=[] 当
+            # 「没给」丢掉，接收方重新取日历，把调用方已知的「日历不可用」
+            # 误记成成功。只有 None（未提供）才让接收方自取。
+            kw = {"calendar": calendar} if (wants_cal and calendar is not None) else {}
             msg = mod.daily_sync(trade_date, **kw)
             print(msg)
             ok = bool(getattr(msg, "ok", True))
@@ -365,6 +368,10 @@ def _run_day(trade_date: dt.date, latest: dt.date, out_dir: str, workers: int,
     bars_cache = seed_bars_from_prev(out_dir, trade_date, calendar, bars_cache)
 
     spot = acquire_spot(trade_date, latest, out_dir, refresh, calendar)
+    # 缺行快照（partial）不落缓存，其结果也不得提交（复审#1）：partial 不写 spot
+    # 分片，若照常 save_result 会继承旧 spot_gen → 「新结果 + 旧快照 + 新时间戳」
+    # 的有效缓存；首次运行则写出无 spot_gen 的纯结果缓存，下次直接命中不自愈。
+    spot_partial = bool(getattr(spot, "attrs", {}).get("partial"))
     if spot is None and trade_date < latest:
         cands, extras = fetch_history_pool_candidates(trade_date)
         ctx = {}
@@ -385,9 +392,13 @@ def _run_day(trade_date: dt.date, latest: dt.date, out_dir: str, workers: int,
                                    bars_cache=bars_cache)
     print(f"分析完成: 成功 {len(results)} 只，跳过 {len(skipped)} 只"
           f"（日K失败/上市不足{MIN_BARS}根K线）")
-    cache_store.save_result(out_dir, trade_date, results, skipped, cands,
-                            bars=bars_cache, ctx=ctx)
-    print(f"  [缓存] 完整结果与日K bars 已存入滚动缓存: {trade_date}")
+    if spot_partial:
+        print("  [缓存⚠] 本次快照缺行（partial）：结果与日K不落缓存，"
+              "下次运行重拉重算（上一次已提交的好缓存原样保留）")
+    else:
+        cache_store.save_result(out_dir, trade_date, results, skipped, cands,
+                                bars=bars_cache, ctx=ctx)
+        print(f"  [缓存] 完整结果与日K bars 已存入滚动缓存: {trade_date}")
     for w in doctor_check(spot, results, bars_cache, trade_date):
         print(f"  [体检⚠] {w}")
     return results, skipped, cands, ctx

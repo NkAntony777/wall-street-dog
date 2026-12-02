@@ -44,6 +44,10 @@ def _rebind_paths() -> None:
     这些常量在 import 时按当时的 C.DATA_DIR 算定；若本模块先于 --out 下发被
     导入（研究脚本/测试/主流程提前 import），不重绑就会把模型/校准件读写到旧
     输出树。由 config._bind_paths 在席位切换/--out 下发时调用（只重绑已导入者）。
+
+    同时清空 _MEM_CACHE（复审#2）：交易日历/本席事件/squad_by_date 都是按
+    **当时的输出树与活跃席位**读出来的。只改路径常量而留着旧记忆，先在 A 树/
+    A 席预热再切到 B，特征仍来自 A —— 排名错乱且会写进不可改写的台账。
     """
     global MODEL_DIR, MODEL_JSON, MODEL_PREV_JSON, MODEL_XGB_JSON, ISO_JSON
     MODEL_DIR = os.path.join(C.DATA_DIR, "model")
@@ -51,6 +55,7 @@ def _rebind_paths() -> None:
     MODEL_PREV_JSON = os.path.join(MODEL_DIR, "model_prev.json")
     MODEL_XGB_JSON = os.path.join(MODEL_DIR, "model_xgb.json")
     ISO_JSON = os.path.join(MODEL_DIR, "iso.json")
+    _MEM_CACHE.clear()
 
 # 15 特征（v2.1 = e2 的 14 维 + it_ztc_pct）
 # it_ztc_pct=(当日涨停触及家数/50)×rank(个股pct)：deep3 特征席唯一过 CI 的增量

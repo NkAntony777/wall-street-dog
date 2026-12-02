@@ -5653,6 +5653,67 @@ def test_spot_save_failure_invalidates_commit():
     print("PASS spot save failure invalidates commit")
 
 
+def test_partial_spot_result_not_committed():
+    """partial 快照的结果不得提交主文件（复审#1 partial 分支）。
+
+    fetch_spot 对 attrs["partial"]=True 不写 spot 分片但仍返回 DataFrame，
+    pipeline 此前无条件 save_result：① 有旧完整缓存时继承旧 spot_gen →
+    「partial 新结果 + 旧快照 + 新时间戳」的有效缓存；② 首次 partial 运行写出
+    无 spot_gen 的纯结果缓存，cache_is_valid 仍放行、下次直接命中不自愈。
+    现在 partial 一律不提交结果主文件（上一次已提交的好缓存原样保留）。
+    """
+    import tempfile
+    from unittest import mock
+
+    import cache_store as CS
+    import datasources.spot as SP
+    import pipeline as PL
+
+    d = dt.date(2026, 12, 1)
+    partial = pd.DataFrame({"code": [f"6000{i:02d}" for i in range(120)]})
+    partial.attrs["partial"] = True
+
+    def run_partial(td):
+        with mock.patch.object(SP, "_spot_em_direct", return_value=partial), \
+             mock.patch.object(SP, "_normalize_spot", side_effect=lambda x: x), \
+             mock.patch.object(PL, "guard_intraday", return_value=None), \
+             mock.patch.object(PL, "candidates_from_spot",
+                               return_value=[{"code": "600001"}]), \
+             mock.patch.object(PL, "assemble_market_context",
+                               return_value=({}, {})), \
+             mock.patch.object(PL, "analyze_all",
+                               return_value=([{"code": "600001",
+                                               "marker": "new"}], [])), \
+             mock.patch.object(PL, "doctor_check", return_value=[]):
+            return PL.run_day(d, d, td, workers=1, refresh=True, calendar=[d])
+
+    with tempfile.TemporaryDirectory() as td:
+        # 场景A：已有旧的完整提交（old 结果 + old 快照）
+        CS.save_spot(td, d, pd.DataFrame({"code": ["600000"]}))
+        CS.save_result(td, d, [{"code": "600000", "marker": "old"}], [], [])
+        CS._MEMO.clear()
+        old = CS.load(td, d)
+        assert SP.cache_is_valid(old, d) and old.get("spot") is not None
+        res, _, _, _ = run_partial(td)
+        assert res[0]["marker"] == "new", "本次仍应照常出结果（只是不落缓存）"
+        CS._MEMO.clear()
+        got = CS.load(td, d)
+        assert got["results"][0]["marker"] == "old", \
+            "partial 结果不得提交，旧提交点须原样保留"
+        assert got["ts"] == old["ts"] and got["spot_gen"] == old["spot_gen"], \
+            "不得形成「新结果 + 旧快照 + 新时间戳」的混合缓存"
+        assert got.get("spot") is not None and SP.cache_is_valid(got, d)
+
+    with tempfile.TemporaryDirectory() as td:
+        # 场景B：空缓存首次 partial 运行 → 不得写出无 spot_gen 的纯结果缓存
+        run_partial(td)
+        CS._MEMO.clear()
+        got = CS.load(td, d)
+        assert not got.get("results"), f"partial 首次运行不得提交结果: {got}"
+        assert not SP.cache_is_valid(got, d), "缺快照的结果缓存不得判有效命中"
+    print("PASS partial spot result not committed")
+
+
 def test_work_env_outdir_full_tree():
     """work.py + WSD_OUT_DIR 必须整树下发（复审#2）。
 
@@ -5832,6 +5893,97 @@ def test_pool_raw_positive_tc_empty_is_failure():
         P._POOL_MEMO.clear(); P._POOL_STATUS.clear()
         shutil.rmtree(tmp2, ignore_errors=True)
     print("PASS pool raw positive tc empty is failure")
+
+
+def test_pool_raw_empty_pool_needs_explicit_tc_zero():
+    """历史空池只有**明确 tc==0** 才合法（复审#4 tc 缺失口径）。
+
+    不完整检查此前要求 tc is not None and tc>0，于是历史 {"pool": []} 且 tc
+    缺失/空串/非数字（解析为 None）绕过失败分支，被记忆化为 status=ok →
+    screen 记入 empty_pool_days，把「接口没给总数」当成「当日确认无涨停」。
+    现在 n_merged==0 且 tc!=0 一律 None+error；盘中 preview 分支不变。
+    """
+    import shutil
+    import tempfile
+
+    import datasources.pools as P
+    import vane.screen as VS
+
+    def row(c, lb=1):
+        return {"c": c, "n": "票" + c[-2:], "p": 12340, "zdp": 9.97,
+                "amount": 8e7, "hs": 500.0, "lbc": lb, "fbt": 93100,
+                "fund": 1.6e8, "hybk": "测试业", "ltsz": 5e9}
+
+    tmp = tempfile.mkdtemp()
+    keepP = (P.POOL_ARCHIVE, P._http_get_json, P._is_intraday)
+    P.POOL_ARCHIVE = os.path.join(tmp, "pools")
+    P._is_intraday = lambda date: False
+    try:
+        # ①②③ tc 缺失 / 空串 / 非数字 + 空池 → None + error
+        for i, payload in enumerate(({"pool": []},
+                                     {"pool": [], "tc": ""},
+                                     {"pool": [], "tc": "abc"})):
+            P._http_get_json = lambda *a, _p=payload, **k: _p
+            P._POOL_MEMO.clear(); P._POOL_STATUS.clear()
+            day = f"2026111{i}"
+            assert P.pool_raw("zt", day) is None, payload
+            assert P.pool_status("zt", day) == "error", payload
+        # ④ 明确 tc==0 仍是合法空池（口径没被改坏）
+        P._http_get_json = lambda *a, **k: {"pool": [], "tc": 0}
+        P._POOL_MEMO.clear(); P._POOL_STATUS.clear()
+        assert P.pool_raw("zt", "20261114") == []
+        assert P.pool_status("zt", "20261114") == "ok"
+        # ⑤ 有行但 tc 缺失：无法核对完整性，照常返回（不是空池分支）
+        P._http_get_json = lambda *a, **k: {"pool": [row("600001")]}
+        P._POOL_MEMO.clear(); P._POOL_STATUS.clear()
+        got = P.pool_raw("zt", "20261115")
+        assert got is not None and len(got) == 1, got
+        # ⑥ 盘中预览：空池照常返回（live 不追完整）
+        P._is_intraday = lambda date: True
+        P._http_get_json = lambda *a, **k: {"pool": []}
+        P._POOL_MEMO.clear(); P._POOL_STATUS.clear()
+        assert P.pool_raw("zt", "20261125") == []
+    finally:
+        P.POOL_ARCHIVE, P._http_get_json, P._is_intraday = keepP
+        P._POOL_MEMO.clear(); P._POOL_STATUS.clear()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # ⑦ 穿过真实 screen.build_rows：tc 缺失的空池日进 fail_days（非 empty_pool_days）
+    dates = [dt.date(2026, 11, x) for x in range(9, 14)]
+    iso = [d.isoformat() for d in dates]
+    today = dates[-1]
+    bad_iso, bad_ymd = iso[1], iso[1].replace("-", "")
+    tmp2 = tempfile.mkdtemp()
+    keepP2 = (P.POOL_ARCHIVE, P._http_get_json, P._is_intraday)
+    keepV = (VS.pool_raw, VS.parse_pool, VS.trade_calendar, VS.pool_status,
+             VS._window_days)
+    P.POOL_ARCHIVE = os.path.join(tmp2, "pools")
+    P._is_intraday = lambda date: False
+
+    def fake(url, params, referer, timeout=6, retries=None, fresh=False):
+        if params["date"] == bad_ymd:
+            return {"pool": []}                  # tc 缺失
+        return {"pool": [row("600001", 1)], "tc": 1}
+
+    P._http_get_json = fake
+    P._POOL_MEMO.clear(); P._POOL_STATUS.clear()
+    VS.pool_raw = P.pool_raw
+    VS.pool_status = P.pool_status
+    VS.parse_pool = data_source.parse_pool
+    VS._window_days = lambda td, w=20: (dates, True)
+    VS.trade_calendar = lambda: dates
+    try:
+        built = VS.build_rows(today)
+        assert built.get("error"), built
+        assert bad_iso in built["fail_days"], built
+        assert bad_iso not in built["empty_pool_days"], built
+    finally:
+        P.POOL_ARCHIVE, P._http_get_json, P._is_intraday = keepP2
+        (VS.pool_raw, VS.parse_pool, VS.trade_calendar, VS.pool_status,
+         VS._window_days) = keepV
+        P._POOL_MEMO.clear(); P._POOL_STATUS.clear()
+        shutil.rmtree(tmp2, ignore_errors=True)
+    print("PASS pool raw empty pool needs explicit tc zero")
 
 
 def test_http_fresh_drops_pool_on_all_paths():
@@ -6046,13 +6198,104 @@ def test_ziyang_auction_degraded_sync_status():
     print("PASS ziyang/auction degraded sync status")
 
 
+def test_ziyang_internal_degradation_and_empty_calendar():
+    """内部吞掉的降级也要记 ok:false；显式空日历必须下传（复审#5）。
+
+    此前只有**抛异常**的失败进 degraded：snapshot_ths_pool 失败返回 None、
+    ensure_partner_trades 单成员失败后继续、legion 评审把拉取失败记 skip 后
+    返回普通摘要 —— 这三类内部降级 daily_sync 收不到，仍返回 ok=True。
+    另外 pipeline 用 `if calendar` 判断，显式 calendar=[] 被当「没给」丢掉。
+    """
+    import contextlib
+    import tempfile
+    from unittest import mock
+
+    import pipeline as PL
+    import ziyang
+    import ziyang.config as ZC
+    import ziyang.fusion as ZF
+    import ziyang.ledger as ZL
+    import ziyang.legion as ZG
+    import ziyang.profile as ZP
+    import ziyang.screen as ZS
+    import ziyang.seatdata as ZD
+    import ziyang.themed as ZT
+    from syncmsg import SyncMsg
+
+    d = dt.date(2026, 12, 1)
+    fixed_now = dt.datetime(2026, 12, 1, 16, 0)
+
+    # ① 真实 legion.review：成员 CSV 拉取失败记 skip → 结构化 ok=False
+    with tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as es:
+        es.enter_context(mock.patch.object(ZC, "DATA_DIR", td))
+        # 每次返回新 dict：review 会就地 update state，共享同一对象会让
+        # 第二次调用误判「本月已评」而跳过
+        es.enter_context(mock.patch.object(ZG, "load_state", side_effect=lambda: {
+            "members": {"在任甲": {"code": "10000002"}},
+            "challengers": {"测试盟友甲": {"code": "10000001", "relay_n": 5}},
+            "last_review": None}))
+        es.enter_context(mock.patch.object(
+            ZG, "_zy_ignitions",
+            return_value=pd.DataFrame(columns=["交易日期", "股票代码", "d1"])))
+        es.enter_context(mock.patch.object(ZG, "_save_state", return_value=None))
+        es.enter_context(mock.patch.object(ZG, "_ensure_member_csv",
+                                           return_value=False))
+        r = ZG.review(today=d)
+        assert isinstance(r, SyncMsg) and r.ok is False, r
+        assert "CSV 拉取失败" in (r.error or ""), r.error
+        tick = ZG.daily_tick()
+        assert isinstance(tick, SyncMsg) and tick.ok is False, tick
+        assert "CSV 拉取失败" in (tick.error or ""), tick.error
+
+    # ② daily_sync：THS 返回 None / 军团明细部分失败 / 军团进化降级（均不抛）
+    with tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as es:
+        for mod, name, val in (
+            (ZD, "last_trade_date", d), (ZD, "now_cn", fixed_now),
+            (ZD, "update_seat_trades", []), (ZD, "fetch_snapshot_any", {}),
+            (ZD, "load_bars_cache", {}), (ZD, "float_shares_map", {}),
+            (ZD, "industry_map", {}), (ZP, "build_profile", {"eve": {}}),
+            (ZS, "predict", {"trade_date": d, "predictions": [], "all": []}),
+            (ZL, "register", "登记0只"), (ZL, "verify", "核验0行"),
+            (ZD, "snapshot_ths_pool", None),
+            (ZF, "ensure_partner_trades", ["测试盟友甲 刷新失败（RuntimeError）"]),
+            (ZG, "daily_tick",
+             SyncMsg("军团tick：军团重排", ok=False,
+                     error="测试盟友甲：CSV 拉取失败，留池待下月")),
+        ):
+            es.enter_context(mock.patch.object(mod, name, return_value=val))
+        es.enter_context(mock.patch.object(ZD, "save_bars_cache",
+                                           return_value=None))
+        es.enter_context(mock.patch.object(ZT, "build_features",
+                                           return_value=None))
+        es.enter_context(mock.patch.object(ZC, "DATA_DIR", td))
+        m = ziyang.daily_sync(d)
+        assert isinstance(m, SyncMsg) and m.ok is False, m
+        for mark in ("THS 快照", "军团明细刷新降级", "军团进化降级"):
+            assert mark in (m.error or ""), (mark, m.error)
+
+    # ③ pipeline：显式 calendar=[] 必须原样下传（此前被当「没给」丢掉）
+    import auction
+    with tempfile.TemporaryDirectory() as td:
+        keep = PL._BYPASS_MODULES
+        PL._BYPASS_MODULES = (("竞价采集", "auction", True),)
+        try:
+            with mock.patch.object(auction, "daily_sync",
+                                   return_value=SyncMsg("竞价 ok", ok=True)) as m:
+                PL.sync_bypass_modules(d, calendar=[], out_dir=td)
+            assert m.call_args.kwargs.get("calendar") == [], m.call_args
+        finally:
+            PL._BYPASS_MODULES = keep
+    print("PASS ziyang internal degradation and empty calendar")
+
+
 def test_run_daily_batch_aggregates_exit_code():
-    """run_daily.bat 必须汇总三步退出码（复审#7 真实批处理入口）。
+    """run_daily.bat 必须汇总三步退出码（复审#7/#6 真实批处理入口）。
 
     此前顺序执行 main/calibrate/research 无 errorlevel 检查，只要最后一步成功
     整个计划任务就以 0 结束 —— main.py 报告写失败的非零退出被掩盖。现在任一
-    步非零即 exit /b 非零。用真实 batch 文本、仅把三步 python 调用换成退出码
-    桩（cmd /c exit N），穿过 cmd.exe 验证汇总逻辑（非 Windows 跳过）。
+    步非零即 exit /b 非零；判据是「不等于 0」而非 if errorlevel 1（后者语义
+    >=1，sys.exit(-1) 等负非零码会漏掉）。同时验证失败后**三步仍都执行**。
+    用真实 batch 文本、仅把三步 python 调用换成退出码桩，穿过 cmd.exe 验证。
     """
     import subprocess
     import tempfile
@@ -6068,22 +6311,32 @@ def test_run_daily_batch_aggregates_exit_code():
         "res": '"%PY%" research_scan.py --update >> "%WSD_OUT_DIR%\\auto.log" 2>&1',
     }
     for c1, c2, c3, want in ((1, 0, 0, 1), (0, 1, 0, 1), (0, 0, 1, 1),
-                             (0, 0, 0, 0), (1, 1, 1, 1)):
+                             (0, 0, 0, 0), (1, 1, 1, 1),
+                             (-1, 0, 0, 1), (0, -1, 0, 1), (0, 0, -1, 1),
+                             (-1, -1, -1, 1)):
         txt = real
         for key, code in (("main", c1), ("cal", c2), ("res", c3)):
             assert steps[key] in txt, f"batch 步骤行变了，测试需同步: {key}"
             txt = txt.replace(
                 steps[key],
-                f'cmd /c exit {code} >> "%WSD_OUT_DIR%\\auto.log" 2>&1')
+                f'cmd /c "echo STEP_{key.upper()} & exit {code}"'
+                ' >> "%WSD_OUT_DIR%\\auto.log" 2>&1')
         with tempfile.TemporaryDirectory() as td:
             bat = os.path.join(td, "run_daily_stub.bat")
             with open(bat, "w", encoding="utf-8") as f:
                 f.write(txt)
-            env = dict(os.environ, WSD_OUT_DIR=os.path.join(td, "out"))
+            out = os.path.join(td, "out")
+            env = dict(os.environ, WSD_OUT_DIR=out)
             r = subprocess.run(["cmd", "/c", bat], check=False, env=env,
                                capture_output=True)
             assert r.returncode == want, (c1, c2, c3, r.returncode,
                                           r.stdout, r.stderr)
+            with open(os.path.join(out, "auto.log"), encoding="utf-8",
+                      errors="replace") as f:
+                log = f.read()
+            for key in steps:
+                assert f"STEP_{key.upper()}" in log, \
+                    f"失败后仍须执行全部三步，缺 {key}: {(c1, c2, c3)}\n{log}"
     print("PASS run_daily batch aggregates exit code")
 
 
@@ -6480,6 +6733,7 @@ def test_ziyang_submodule_paths_rebind_on_outdir():
     import ziyang.seatdata as ZSD
 
     prev_override, prev_eff = OD._override, OD.current()
+    prev_key = ZC._ACTIVE_KEY
     with tempfile.TemporaryDirectory() as td:
         try:
             OD.configure(td)
@@ -6499,10 +6753,66 @@ def test_ziyang_submodule_paths_rebind_on_outdir():
             assert os.path.abspath(ZSD._SNAPSHOT_CSV).startswith(seat_root), ZSD._SNAPSHOT_CSV
             assert os.path.abspath(ZPM.POOL_MODEL_JSON).startswith(seat_root), ZPM.POOL_MODEL_JSON
         finally:
-            ZC.use_seat("ziyang")
+            ZC.use_seat(prev_key)
             OD.configure(prev_eff)
             OD._override = prev_override
     print("PASS ziyang submodule paths rebind on outdir")
+
+
+def test_ziyang_memo_invalidated_on_rebind():
+    """路径重绑必须失效进程内记忆（复审#2 跨树/跨席位污染）。
+
+    _rebind_paths 此前只改路径常量：scorer._MEM_CACHE 仍存旧树的交易日历、
+    旧席位的事件与 squad_by_date，seatdata._IND_MAP_MEMO 仍存旧归档树的行业
+    映射。先在 A 树/A 席预热再切到 B，模型路径已换而特征仍来自 A → 排名错乱
+    且写进不可改写的台账。现在重绑即清空/作废两处记忆。
+    """
+    import tempfile
+
+    import outdir as OD
+    import ziyang.config as ZC
+    import ziyang.scorer as ZSC
+    import ziyang.seatdata as ZSD
+
+    prev_override, prev_eff = OD._override, OD.current()
+    prev_key = ZC._ACTIVE_KEY
+    with tempfile.TemporaryDirectory() as ta, \
+            tempfile.TemporaryDirectory() as tb:
+        try:
+            OD.configure(ta)
+            # 在 A 树预热三处记忆（直接塞标记值，避免依赖真实 CSV/网络）
+            ZSC._MEM_CACHE["cal"] = (["2026-11-10"], {"2026-11-10": 0})
+            ZSC._MEM_CACHE["zy"] = "A 席事件"
+            ZSC._MEM_CACHE["squad_by_date"] = {"2026-11-10": {"600001"}}
+            ZSD._IND_MAP_MEMO = {"600001": "A 树行业"}
+            assert ZSD.archive_industry_map() == {"600001": "A 树行业"}
+
+            # ① 换输出树：记忆必须失效（否则特征仍来自 A 树）
+            OD.configure(tb)
+            assert not ZSC._MEM_CACHE, ZSC._MEM_CACHE
+            assert ZSD._IND_MAP_MEMO is None, ZSD._IND_MAP_MEMO
+
+            # ② 换席位（同一棵树）：同样必须失效（否则特征仍来自旧席位）
+            ZSC._MEM_CACHE["zy"] = "A 席事件"
+            ZSC._MEM_CACHE["squad_by_date"] = {"2026-11-10": {"600001"}}
+            ZSD._IND_MAP_MEMO = {"600001": "A 席行业"}
+            ZC.use_seat("kyxadj")
+            assert not ZSC._MEM_CACHE, ZSC._MEM_CACHE
+            assert ZSD._IND_MAP_MEMO is None, ZSD._IND_MAP_MEMO
+
+            # ③ 失效后重取须落到新树/新席位（不是拿回旧记忆）
+            root_b = os.path.abspath(tb)
+            assert os.path.abspath(ZSC.MODEL_DIR).startswith(root_b)
+            assert "kaiyuan" in ZC.DATA_DIR, ZC.DATA_DIR
+            got = ZSD.archive_industry_map()
+            assert got == {}, f"新树无归档 → 空映射，不得返回旧树内容: {got}"
+        finally:
+            ZC.use_seat(prev_key)
+            OD.configure(prev_eff)
+            OD._override = prev_override
+            ZSC._MEM_CACHE.clear()
+            ZSD._IND_MAP_MEMO = None
+    print("PASS ziyang memo invalidated on rebind")
 
 
 if __name__ == "__main__":
@@ -6628,12 +6938,15 @@ if __name__ == "__main__":
     test_research_scan_universe_records()
     test_cache_shard_generation_consistency()
     test_spot_save_failure_invalidates_commit()
+    test_partial_spot_result_not_committed()
     test_work_env_outdir_full_tree()
     test_vane_pool_parse_failure_is_not_empty_pool()
     test_pool_raw_positive_tc_empty_is_failure()
+    test_pool_raw_empty_pool_needs_explicit_tc_zero()
     test_http_fresh_drops_pool_on_all_paths()
     test_sync_status_structured_failure()
     test_ziyang_auction_degraded_sync_status()
+    test_ziyang_internal_degradation_and_empty_calendar()
     test_run_daily_batch_aggregates_exit_code()
     test_prune_spares_fresh_tmp()
     test_report_write_failure_propagates()
@@ -6643,4 +6956,5 @@ if __name__ == "__main__":
     test_ziyang_ensure_model_refuses_unusable_xgb_fallback()
     test_ziyang_bars_cache_seat_independent()
     test_ziyang_submodule_paths_rebind_on_outdir()
+    test_ziyang_memo_invalidated_on_rebind()
     print("\n全部离线测试通过")

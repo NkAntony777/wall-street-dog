@@ -135,20 +135,19 @@ def _install_stub(records_by_layer=None, raise_load=False, sync_fn=None):
 
 
 def _uninstall_stub():
-    """还原真实模块对象（复审#9），而非一删了之。
+    """还原真实模块对象（复审#9），而非一删了之；无活动 stub 时幂等 no-op。
 
     此前只 pop sys.modules + delattr：真实模块被丢弃，跨文件共跑时
     test_vane_premium_data 持有的 PD 与 sys.modules 不再同一，后续 import
     触发重导入（重跑导入副作用、丢模块级状态）。现在按安装时保存的原值
-    原样还原（对象同一性）；未曾安装/真实模块本不存在时退回旧的移除行为。
+    原样还原（对象同一性）。_REAL_PD is None ⇒ 当前无 stub 占用，直接返回：
+    否则 try 内已卸载、finally 再卸一次会走移除分支，把刚恢复的真实模块
+    删掉，重新制造本函数要修的那个不一致（复审#3）。
     """
     global _REAL_PD
-    import vane as _vane
     if _REAL_PD is None:
-        sys.modules.pop("vane.premium_data", None)
-        if hasattr(_vane, "premium_data"):
-            delattr(_vane, "premium_data")
         return
+    import vane as _vane
     real_mod, real_attr = _REAL_PD
     _REAL_PD = None
     if real_mod is not None:
@@ -563,8 +562,15 @@ def test_stub_uninstall_restores_real_module():
             "真实模块对象须原样还原（同一性）"
         assert getattr(_vane, "premium_data", None) is before_attr
         assert sys.modules["vane.premium_data"] is real_pd
+        # 幂等（复审#3）：无活动 stub 时再卸一次（try 已卸 + finally 再卸）
+        # 不得走移除分支删掉刚恢复的真实模块
+        _uninstall_stub()
+        assert sys.modules.get("vane.premium_data") is real_pd, \
+            "二次卸载须 no-op，不得删除已恢复的真实模块"
+        assert getattr(_vane, "premium_data", None) is before_attr
     finally:
         _uninstall_stub()
+    assert sys.modules.get("vane.premium_data") is real_pd
     print("PASS stub uninstall restores real module")
 
 
@@ -583,10 +589,15 @@ def test_conftest_teardown_restores_override():
 
     import outdir
 
-    spec = importlib.util.spec_from_file_location(
-        "_cf_under_test", os.path.join(ROOT, "tests", "conftest.py"))
-    cf = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(cf)
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "_cf_under_test", os.path.join(ROOT, "tests", "conftest.py"))
+        cf = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cf)
+    except ImportError:
+        # conftest 顶层 import pytest；本文件还要能当脚本跑，没装 pytest 时跳过
+        print("SKIP conftest teardown（未装 pytest）")
+        return
     fn = cf._redirect_runtime_dirs
     # pytest.fixture 包装（8.4+/9 为 FixtureFunctionDefinition）→ 解包取生成器
     while not inspect.isgeneratorfunction(fn):
@@ -598,22 +609,28 @@ def test_conftest_teardown_restores_override():
 
     prev_override, prev_eff = outdir._override, outdir.resolve(None)
     tmp = tempfile.mkdtemp()
+    other = tempfile.mkdtemp()
     try:
-        outdir._override = None                # 模拟测试前「未下发」纯净态
-        pristine_eff = outdir.resolve(None)    # env 或默认 "out"
-        gen = fn(Path(tmp), None)              # 夹具体未用 monkeypatch
-        next(gen)                              # setup → configure(tmp)
-        assert outdir._override == tmp, outdir._override
-        try:
-            next(gen)                          # teardown（finally 还原）
-        except StopIteration:
-            pass
-        assert outdir._override is None, outdir._override   # 修复点：复位为 None
-        assert outdir.resolve(None) == pristine_eff
+        # 测试前的两种进程态都要覆盖：None（未下发纯净态）与非空（已下发别的树）
+        for pre in (None, other):
+            outdir._override = pre
+            pristine_eff = outdir.resolve(None)
+            gen = fn(Path(tmp), None)          # 夹具体未用 monkeypatch
+            next(gen)                          # setup → configure(tmp)
+            assert outdir._override == tmp, outdir._override
+            try:
+                next(gen)                      # teardown（finally 还原）
+            except StopIteration:
+                pass
+            assert outdir._override == pre, (pre, outdir._override)
+            assert outdir.resolve(None) == pristine_eff
     finally:
-        outdir._override = prev_override
+        # 还原顺序与夹具同口径：先 configure 再复位 _override，否则 configure
+        # 会把刚复位的 _override 覆盖成 prev_eff
         outdir.configure(prev_eff)
+        outdir._override = prev_override
         shutil.rmtree(tmp, ignore_errors=True)
+        shutil.rmtree(other, ignore_errors=True)
     print("PASS conftest teardown restores override")
 
 

@@ -90,7 +90,11 @@ def daily_sync(trade_date: dt.date | None = None) -> str:
     t["画像"] = _time.time() - t0
     try:
         from .seatdata import snapshot_ths_pool
-        snapshot_ths_pool()                     # 题材资产保全（一年滚动窗口）
+        # 内部吞掉的失败也要留痕（复审#5）：snapshot_ths_pool 请求失败/空池
+        # 返回 None 而不抛，只靠 except 收不到 → 整体仍记 ok:true。
+        if snapshot_ths_pool() is None:         # 题材资产保全（一年滚动窗口）
+            degraded.append("THS 快照未落地（接口不可用或返回空）")
+            print("[紫阳] THS 快照未落地（接口不可用或返回空），次日需补拉")
     except Exception as e:                      # noqa: BLE001 快照失败不阻断主链
         degraded.append(f"THS 快照失败（{type(e).__name__}）")
         print(f"[紫阳] THS 快照失败（{type(e).__name__}），次日需补拉")
@@ -104,13 +108,18 @@ def daily_sync(trade_date: dt.date | None = None) -> str:
         print(f"[紫阳] 题材特征重建失败（{type(e).__name__}），特征表可能滞后")
     try:
         from .fusion import ensure_partner_trades
-        ensure_partner_trades()                 # 军团 CSV 保鲜（路线图#2）
+        pf = ensure_partner_trades() or []      # 军团 CSV 保鲜（路线图#2）
+        if pf:
+            degraded.append("军团明细刷新降级（" + "、".join(pf) + "）")
     except Exception as e:                      # noqa: BLE001 军团旧档不阻断主链
         degraded.append(f"军团刷新失败（{type(e).__name__}）")
         print(f"[紫阳] 军团刷新失败（{type(e).__name__}），先验沿用旧档")
     try:
         from . import legion
-        print(f"[军团] {legion.daily_tick()}")  # 月边界自动重排（评审段全离线）
+        lmsg = legion.daily_tick()              # 月边界自动重排（评审段全离线）
+        print(f"[军团] {lmsg}")
+        if not getattr(lmsg, "ok", True):
+            degraded.append(f"军团进化降级（{getattr(lmsg, 'error', None) or lmsg}）")
     except Exception as e:                      # noqa: BLE001 进化失败沿用现名单
         degraded.append(f"军团进化失败（{type(e).__name__}）")
         print(f"[军团] 进化失败（{type(e).__name__}: {e}），沿用现有名单")
