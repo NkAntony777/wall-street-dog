@@ -127,12 +127,21 @@ def test_cache_is_valid():
 
     回归点：盘中作废判定此前包在 trade_date == today 里——前一天 14:xx 的
     盘中快照过了零点就被永久判成收盘数据。
+
+    时间戳按**北京时间**构造：is_intraday_cache 用北京时间换算 epoch
+    （此前按宿主机本地时区，非 CST 机器上判定整体平移 8 小时）。
+    这里若用 dt.datetime.combine(...) 不带 tzinfo，转 epoch 时走的是**宿主机
+    本地时区**——本机恰好是 UTC+8（等同北京）所以看不出，换一台 UTC 机器
+    就会把「盘中 14:00」算成「北京 22:00」（已在收盘缓冲之后）而断言失败。
     """
     V = cache_store.CACHE_VERSION
     today = dt.date.today()
     yday = today - dt.timedelta(days=1)
-    close_ts = dt.datetime.combine(today, dt.time(15, 30)).timestamp()   # 收盘缓冲后
-    noon_ts = dt.datetime.combine(today, dt.time(14, 0)).timestamp()     # 盘中
+    import clock as _clock
+    _tz = _clock.cn_tz()
+    assert _tz is not None, "缺 tzdata → 北京时间换算不可用"
+    close_ts = dt.datetime.combine(today, dt.time(15, 30), _tz).timestamp()   # 收盘缓冲后
+    noon_ts = dt.datetime.combine(today, dt.time(14, 0), _tz).timestamp()     # 盘中
 
     def mk(date, ts, version=V):
         return {"date": date, "ts": ts, "version": version}
@@ -143,7 +152,7 @@ def test_cache_is_valid():
     assert not data_source.cache_is_valid(mk(today, close_ts, V - 1), today)  # 旧版本
     assert not data_source.cache_is_valid(mk(today, 0), today)           # 无时间戳
     # 复盘日盘中写的缓存一律作废：与今天几号、现在几点都无关
-    y_noon = dt.datetime.combine(yday, dt.time(14, 0)).timestamp()
+    y_noon = dt.datetime.combine(yday, dt.time(14, 0), _tz).timestamp()
     assert not data_source.cache_is_valid(mk(today, noon_ts), today)
     assert not data_source.cache_is_valid(mk(yday, y_noon), yday)        # 过零点后仍作废
     assert cache_store.is_intraday_cache(mk(yday, y_noon), yday)
