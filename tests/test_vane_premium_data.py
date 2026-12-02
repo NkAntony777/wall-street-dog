@@ -257,6 +257,70 @@ def test_settled_row_not_overwritten_after_window_slides_out():
     print("PASS settled row not overwritten after window slides out")
 
 
+def test_settled_legacy_label_promo_backfilled():
+    """升级前已结算标签缺 old_promo_p 必须回填（复审#8）：只补特征、不改结果。
+
+    升级前落盘的已结算行（exited/unresolved=0）写在 old_prob_of 回填逻辑存在
+    之前，old_promo_p 永久为空 → premium_model._train_subset/_row_finite 整行
+    剔除 → 历史样本永久流失。collect_due 的 settled 分支须从快照 model_score
+    选择性回填（minute20 与 proxy 两层同口径），net_ret/status 等结果字段不动。
+    """
+    import vane.premium_model as PM
+
+    feats = {"span": 4, "breaks": 0, "seal_ratio": 0.31, "fbt_min": 93,
+             "log_close": 2.3, "log_ltsz": 20.1, "mkt_height": 5,
+             "mkt_two_plus": 12, "ind_zt_count": 3, "ind_max_b": 4,
+             "height_trend": 1.0}
+    tmp, restore = _make_env()
+    try:
+        PD.record_signal(SIG, [_row("600001", 1, **feats)],
+                         now=dt.date(2026, 11, 20))
+        day_map = {"20261123": day_points(10.0), "20261124": day_points(10.5)}
+        bars = _fake_bars({EXEC: 10.0, EXIT: 10.5})
+        PD.collect_due(today=dt.date(2026, 11, 25), calendar=CAL,
+                       fetch_minute=_fake_minute(day_map), fetch_daily=bars)
+        # ── 构造「升级前」状态：快照只有 model_score、已结算标签 old_promo_p 为空 ──
+        upath = PD._universe_path(SIG)
+        snap = PD.fstore.read_json(str(upath))
+        for r in snap["rows"]:
+            r["old_promo_p"] = None
+        PD.fstore.write_json(str(upath), snap)
+        labels = PD._load_labels()
+        assert len(labels) == 2, labels            # minute20 + approx_open
+        for r in labels:
+            assert r["exit_status"] == "exited", r
+            r["old_promo_p"] = ""
+        PD._save_labels(labels)
+        keep = {(r["layer"], r["code"]): (r["net_ret"], r["exit_status"],
+                                          r["entry_status"], r["unresolved_flag"])
+                for r in labels}
+        # ── 重跑：settled 分支回填特征，结果字段逐位不变 ──
+        stats = PD.collect_due(today=dt.date(2026, 11, 26), calendar=CAL,
+                               fetch_minute=_fake_minute(day_map),
+                               fetch_daily=bars)
+        assert stats["promo_backfilled"] == 2, stats
+        after = PD._load_labels()
+        assert len(after) == 2, after
+        want = PD._sigmoid(0.6)                    # 快照 model_score=0.6 → logit 还原
+        for r in after:
+            assert abs(float(r["old_promo_p"]) - want) < 1e-9, r
+            assert (r["net_ret"], r["exit_status"], r["entry_status"],
+                    r["unresolved_flag"]) == keep[(r["layer"], r["code"])], r
+        # 训练层不再剔除这两行（回填前 _train_subset 因 old_promo_p=None 跳过）
+        sub = PM._train_subset(after, "2026-11-26", "minute20")
+        assert len(sub) == 1, sub
+        ok, why = PM._row_finite(sub[0])
+        assert ok, why
+        # 已有有效 old_promo_p 的行不被回填覆盖（选择性：只补缺失/非有限）
+        stats2 = PD.collect_due(today=dt.date(2026, 11, 26), calendar=CAL,
+                                fetch_minute=_fake_minute(day_map),
+                                fetch_daily=bars)
+        assert stats2["promo_backfilled"] == 0, stats2
+    finally:
+        restore()
+    print("PASS settled legacy label promo backfilled")
+
+
 def test_record_signal_roundtrip_freeze_and_features():
     tmp, restore = _make_env()
     try:
@@ -446,10 +510,25 @@ def test_truncated_minute_not_persisted():
 # ---------- 7. 真实 pkl 只读回放（缺配对 T+2，不伪造标签） ----------
 
 def test_real_pkl_replay_readonly():
-    report = PD.replay_real_minute()
-    if report["codes"] == 0:
-        print("SKIP 既有竞价分钟 pkl 目录为空")
+    """真实原料只读回放（复审#15）：固定只读夹具，不再读生产目录。
+
+    此前 replay_real_minute() 读 conftest 重定向后的 AC.MINUTE_DIR（恒空）
+    → codes==0 提前 return → 永久假绿（回放逻辑从未被 CI 覆盖）。现在回放
+    提交在仓库的合成夹具 tests/fixtures/minute_replay/；夹具缺失时显式
+    skip（pytest.skip / 脚本模式打印 SKIP），不得静默当通过。
+    """
+    fixture = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                           "fixtures", "minute_replay")
+    if not os.path.isdir(fixture) or not any(
+            f.endswith(".pkl") for f in os.listdir(fixture)):
+        msg = "回放夹具缺失（tests/fixtures/minute_replay/*.pkl）"
+        if "pytest" in sys.modules:
+            import pytest
+            pytest.skip(msg)
+        print(f"SKIP {msg}")
         return
+    report = PD.replay_real_minute(source_dir=fixture)
+    assert report["codes"] > 0, report
     assert report["monotone_ok"] == report["codes"]
     for day in report["days"]:
         for s in day["samples"]:
@@ -626,6 +705,7 @@ def main():
     test_zero_trade_judged_by_endpoint_cumulative()
     test_production_path_fills_old_promo_p_and_trains()
     test_settled_row_not_overwritten_after_window_slides_out()
+    test_settled_legacy_label_promo_backfilled()
     test_record_signal_roundtrip_freeze_and_features()
     test_collect_due_settled_flow_and_proxy_isolation()
     test_one_word_unfilled_is_settled_cash_slot()

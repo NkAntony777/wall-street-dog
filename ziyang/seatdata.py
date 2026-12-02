@@ -692,6 +692,14 @@ def _fetch_bars_range(code: str, beg: str, end: str,
 
 
 def load_bars_cache() -> dict:
+    # 复审#13：缓存移到席位无关共享根后，一次性接管旧席位目录下的存量件
+    # （不接管则切换后首跑全市场日K重拉，约 5-10 分钟）。
+    legacy = os.path.join(C.RESEARCH_DIR, "ziyang", "bars_cache.pkl")
+    if not os.path.exists(C.BARS_CACHE_PKL) and os.path.exists(legacy):
+        try:
+            os.replace(legacy, C.BARS_CACHE_PKL)
+        except OSError:
+            pass
     if os.path.exists(C.BARS_CACHE_PKL):
         try:
             with open(C.BARS_CACHE_PKL, "rb") as f:

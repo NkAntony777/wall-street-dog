@@ -34,6 +34,7 @@ import pandas as pd
 
 import data_source
 import fstore
+import outdir
 from calib.stats import bh_fdr, cluster_diff, cluster_mean, two_sided_p
 from config import (CALIB_MIN_INFER_DAYS, LIMIT_UP_APPROX, MAIN_BOARD_PREFIXES,
                     ONE_WORD_GAP, PROMOTE_APPROX)
@@ -479,8 +480,16 @@ def main():
     ap.add_argument("--stats-only", action="store_true", help="只重算统计")
     ap.add_argument("--price-check", action="store_true",
                     help="低价口径修复：取不复权K线算复权因子，修正事件日 close 后重验低价因子")
-    ap.add_argument("--out", default="out", help="输出目录（默认 out）")
+    ap.add_argument("--out", default=None,
+                    help="输出目录（默认 out；可用环境变量 WSD_OUT_DIR 覆盖）")
     args = ap.parse_args()
+    # 复审#10：此前 default="out" 且只 set_out_dir(自身) —— WSD_OUT_DIR 被忽略，
+    # 计划任务链里 main/calibrate 写自定义树、本脚本仍读默认树（报「无本地快照
+    # 缓存」或把研究数据写进另一棵树）。与 main.py/calib.cli 同口径：outdir
+    # 整树下发（--out > WSD_OUT_DIR > "out"）。
+    args.out = outdir.configure(args.out)
+    # 脚本入口本模块是 __main__：configure 经 importlib 下发到的是 import 副本，
+    # 运行中这份的路径常量须再算一次（-m 入口时两次调用幂等）。
     set_out_dir(args.out)
     if args.price_check:
         price_check()

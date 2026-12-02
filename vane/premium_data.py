@@ -795,7 +795,7 @@ def collect_due(today: dt.date | None = None,
              "pending": 0, "carry": 0, "nodata": 0, "fail": 0,
              "minute_written": 0, "proxy_rows": 0, "settled_kept": 0,
              "settled_filled": 0, "settled_unfilled": 0,
-             "settled_carry": 0, "settled_pending": 0}
+             "settled_carry": 0, "settled_pending": 0, "promo_backfilled": 0}
 
     def _bucket(prefix: str, row: dict) -> None:
         """按 entry/exit 状态分桶计数（prefix 区分「本次新填」与「沿用已结算」）。
@@ -833,6 +833,23 @@ def collect_due(today: dt.date | None = None,
             return False
         return (str(r.get("exit_status") or "").strip().lower() == "exited"
                 and str(r.get("unresolved_flag") or "0").strip() != "1")
+
+    def _backfill_promo(label: dict, snap_row: dict) -> bool:
+        """已结算旧标签选择性回填缺失/非有限 old_promo_p（复审#8）。
+
+        升级前落盘的已结算行写在 old_prob_of 回填逻辑存在之前，old_promo_p
+        永久为空 → premium_model._train_subset/_row_finite 整行剔除 → 历史
+        样本永久流失（A 臂只能等全新结算日攒够门槛）。从快照还原（优先
+        old_promo_p，缺省 sigmoid(model_score)）；**只补特征**，net_ret/
+        status 等结果字段一律不动。
+        """
+        if _f(label.get("old_promo_p")) is not None:
+            return False
+        p = old_prob_of(snap_row)
+        if p is None:
+            return False
+        label["old_promo_p"] = p
+        return True
 
     for snap in snapshots:
         sig_iso = snap["signal_date"]
@@ -920,8 +937,13 @@ def collect_due(today: dt.date | None = None,
                             "note": "proxy open-open 仅筛选，不入 minute20 门",
                         })
                         pkey = (sig_iso, row["code"], "approx_open")
-                        # 已结算的 proxy 行同样不被覆盖（口径同 minute20 层）
-                        if not _is_settled_label(by_key.get(pkey)):
+                        # 已结算的 proxy 行同样不被覆盖（口径同 minute20 层）；
+                        # 缺 old_promo_p 选择性回填（复审#8，两层同口径）
+                        settled_proxy = by_key.get(pkey)
+                        if _is_settled_label(settled_proxy):
+                            if _backfill_promo(settled_proxy, row):
+                                stats["promo_backfilled"] += 1
+                        else:
                             by_key[pkey] = proxy_row
                         stats["proxy_rows"] += 1
                 except Exception as e:                           # noqa: BLE001
@@ -931,6 +953,10 @@ def collect_due(today: dt.date | None = None,
             # 已结算行不被重算结果覆盖（2026-12-01）：上游分时窗口滑出后重跑会
             # 把 net_ret 覆盖成空 → premium_model._clean_train 整行剔除 → 训练集流失
             if _is_settled_label(existing):
+                # 复审#8：升级前的已结算行缺 old_promo_p → 训练层整行剔除。
+                # 只补特征，结果字段（net_ret/status…）不动。
+                if _backfill_promo(existing, row):
+                    stats["promo_backfilled"] += 1
                 stats["records"] += 1
                 stats["settled_kept"] += 1
                 # 2026-12-02 复审 B-13：此前已结算行只加 records/settled_kept，

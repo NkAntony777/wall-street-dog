@@ -32,7 +32,9 @@ from .seatdata import (get_bars, load_bars_cache, next_bar_after, now_cn,
                        save_bars_cache)
 
 LEDGER_COLS = ["predict_date", "code", "name", "score", "score100", "rank",
-               "eve_tags", "model_version", "stratum", "status", "verify_date",
+               "eve_tags", "model_version",
+               "model_backend",   # 复审#11：xgb 与 logistic 回落同 version，须分层归因
+               "stratum", "status", "verify_date",
                "next_pct", "next_limit", "seat_bought", "seat_net_buy_yi",
                "outcome", "note", "exec_oo", "exec_brk5", "exec_flag",
                "joint_rank",   # v2.5 改动三增列：λ 联合分名次（主 rank 语义不变）
@@ -81,11 +83,27 @@ def eve_tags(pred: dict) -> str:
     return tags
 
 
-def _current_model_version() -> str:
-    """当日甄选用的模型口径（单一事实源=model.json）。"""
+def _current_model_meta() -> dict:
+    """当日甄选用的模型元数据（单一事实源=model.json）。"""
     mp = os.path.join(C.DATA_DIR, "model", "model.json")
     meta = fstore.read_json(mp)
-    return meta.get("version", "?") if isinstance(meta, dict) else "?"
+    return meta if isinstance(meta, dict) else {}
+
+
+def _current_model_version() -> str:
+    return _current_model_meta().get("version", "?")
+
+
+def _current_model_backend() -> str:
+    """当日甄选后端（xgb-cpu/xgb-cuda/cpu-sklearn/…）。
+
+    复审#11：xgb 依赖缺失回落 logistic 时 version 不变，只按 version 分层
+    会把回落期准确率混进 xgb 口径。旧 meta 无 backend 按 kind 推断。
+    """
+    meta = _current_model_meta()
+    if not meta:
+        return "?"
+    return meta.get("backend") or ("xgb" if meta.get("kind") == "xgb" else "logistic")
 
 
 def rows_for(trade_date: dt.date) -> list[dict]:
@@ -123,6 +141,7 @@ def register(trade_date: dt.date, predictions: list[dict],
             ledger = [r for r in ledger if r["predict_date"] != key]
         else:
             return f"{trade_date} 已登记过，拒绝覆写（预注册纪律：预判一经登记不得改）"
+    ver, backend = _current_model_version(), _current_model_backend()
     for p in predictions:
         ledger.append({
             "predict_date": key,
@@ -131,7 +150,8 @@ def register(trade_date: dt.date, predictions: list[dict],
             "rank": p.get("rank", ""), "eve_tags": eve_tags(p),
             "status": "pending", "verify_date": "", "next_pct": "",
             "next_limit": "", "seat_bought": "", "seat_net_buy_yi": "",
-            "model_version": _current_model_version(),
+            "model_version": ver,
+            "model_backend": backend,
             "stratum": p.get("stratum", ""),   # 出勤三层标注（改动五，只标注不改排序）
             "outcome": "", "note": "",
             "exec_oo": "", "exec_brk5": "", "exec_flag": "",
@@ -403,12 +423,17 @@ def accuracy_summary() -> dict:
     out["verdict"] = ("样本不足（独立预判日 %d < %d，不得下结论）" % (n_days, C.MIN_INFER_DAYS)
                       if n_days < C.MIN_INFER_DAYS else "达到判读门槛，见 by_day 分解")
     # 版本分层（路线图#8）：各口径独立 precision/日数。model_version 列于
-    # 2026-09-26 落地，此前登记行无可靠归因 → 如实标注「未记录」（不猜版本）
+    # 2026-09-26 落地，此前登记行无可靠归因 → 如实标注「未记录」（不猜版本）。
+    # 复审#11：再按 backend 细分（version|backend）——xgb 与 logistic 回落
+    # 同 version；无 backend 的存量行保持原 version 键（不猜后端）。
     ver_col = df["model_version"] if "model_version" in df.columns else pd.Series(["未记录"] * len(df))
     df["_ver"] = ver_col.fillna("未记录").replace("", "未记录")
+    be_col = df["model_backend"] if "model_backend" in df.columns else pd.Series(["未记录"] * len(df))
+    df["_be"] = be_col.fillna("未记录").replace("", "未记录")
     by_ver = {}
-    for ver, vg in df.groupby("_ver"):
-        by_ver[ver] = {
+    for (ver, be), vg in df.groupby(["_ver", "_be"]):
+        key = ver if be == "未记录" else f"{ver}|{be}"
+        by_ver[key] = {
             "n_rows": len(vg), "n_days": int(vg["predict_date"].nunique()),
             "precision_at_n": round(100.0 * float((vg["seat_bought"] == "Y").mean()), 1),
             "ignition_hit": round(100.0 * float((vg["outcome"] == "ignited").mean()), 1),

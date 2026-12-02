@@ -32,6 +32,7 @@ import clock
 import fstore
 import pandas as pd
 
+from syncmsg import SyncMsg
 from trade_rules import limit_price
 
 from . import config as C
@@ -290,7 +291,10 @@ def daily_sync(trade_date: dt.date | None = None, calendar: list | None = None,
             continue
         msgs.append(f"{d:%m-%d} {res['rows']}行")
     if stuck:
-        return "竞价采集⚠ " + "｜".join(stuck) + "｜" + ("；".join(msgs) or "无新增")
+        # 结构化失败状态（复审#5）：采集失败此前只是普通字符串，被 pipeline
+        # 记成 ok:true —— 报告失败提示不出现，用户分不清「成功但无数据」与「失败」
+        return SyncMsg("竞价采集⚠ " + "｜".join(stuck) + "｜" + ("；".join(msgs) or "无新增"),
+                       ok=False, error="；".join(stuck))
     if not msgs:
         return f"竞价采集：保留期内无待采执行日（台账 {len(done)} 个执行日）"
     return f"竞价采集：{'｜'.join(msgs)}｜台账 out/research/auction/ledger/"

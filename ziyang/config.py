@@ -66,11 +66,14 @@ def _bind_paths() -> None:
     PROFILE_JSON = os.path.join(d, "profile.json")
     LEDGER_CSV = os.path.join(d, "prediction_ledger.csv")
     REPORT_TXT = os.path.join(d, "report_latest.txt")
-    BARS_CACHE_PKL = os.path.join(d, "bars_cache.pkl")
     PROFILE_HISTORY_CSV = os.path.join(d, "profile_history.csv")
     ABSTAIN_HIST_FILE = os.path.join(d, "top1_history.json")
     # 共享根（不随席位切换）
     RESEARCH_DIR = os.path.join(_OUT_ROOT, "research")
+    # 复审#13：市场级日K缓存必须席位无关——此前绑在席位 DATA_DIR 下，
+    # use_seat("kyxadj") 后全市场日K重拉、更新件也不被默认席位复用。
+    # 旧位置（research/ziyang/bars_cache.pkl）由 load_bars_cache 一次性接管。
+    BARS_CACHE_PKL = os.path.join(RESEARCH_DIR, "bars_cache.pkl")
     FUSION_DIR = os.path.join(RESEARCH_DIR, "fusion")
     FUSION_PARTNER_DIR = os.path.join(FUSION_DIR, "partner_trades")
     ZIYANG_DIR = os.path.join(RESEARCH_DIR, "ziyang")   # 紫阳专属研究目录
@@ -113,7 +116,6 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _OUT_ROOT = os.path.abspath("out")
 DATA_DIR = os.path.join(_OUT_ROOT, "research", "ziyang")
 SEAT_TRADES_CSV = os.path.join(DATA_DIR, "seat_trades.csv")       # 席位明细（全量幂等覆盖）
-BARS_CACHE_PKL = os.path.join(DATA_DIR, "bars_cache.pkl")         # 个股增强日K缓存（市场级，跨席位共享）
 PROFILE_JSON = os.path.join(DATA_DIR, "profile.json")             # 交易画像
 PROFILE_HISTORY_CSV = os.path.join(DATA_DIR, "profile_history.csv")  # 画像每日快照（迭代细描轨迹）
 LEDGER_CSV = os.path.join(DATA_DIR, "prediction_ledger.csv")      # 预判台账
@@ -121,6 +123,7 @@ REPORT_TXT = os.path.join(DATA_DIR, "report_latest.txt")          # 文本报告
 
 # 共享落盘根（跨席位/跨子模块；随 --out 一起重绑，定义见 _bind_paths）
 RESEARCH_DIR = os.path.join(_OUT_ROOT, "research")
+BARS_CACHE_PKL = os.path.join(RESEARCH_DIR, "bars_cache.pkl")   # 个股增强日K缓存（市场级，席位无关，复审#13）
 FUSION_DIR = os.path.join(RESEARCH_DIR, "fusion")
 FUSION_PARTNER_DIR = os.path.join(FUSION_DIR, "partner_trades")
 ZIYANG_DIR = os.path.join(RESEARCH_DIR, "ziyang")   # 紫阳专属研究目录

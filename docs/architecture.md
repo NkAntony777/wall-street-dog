@@ -36,6 +36,7 @@
 ├────────────────────────────────────────────────────────────────┤
 │  clock.py  北京时间钟与时段守卫（零依赖叶子，主工程+ziyang 共用）  │
 │  outdir.py 输出目录（--out）解析与下发（零依赖叶子）              │
+│  syncmsg.py 旁路同步结构化状态 SyncMsg(ok/error)（零依赖叶子）    │
 └────────────────────────────────────────────────────────────────┘
   横切：calib/ 包（评分校准：stats 聚类推断纯函数 / forward 前向数据 / features
   维度分析 / buckets 分桶 / sections 报告区块 / ledger_health 台账判读 / cli 装配
@@ -253,3 +254,4 @@ F analyze_all（并发）→ second_board 五维评分 → cache_store.save_resu
 | datasources/* | 52~390 | 数据源分层 |
 | clock.py | ~90 | 北京时间钟 + 时段守卫（零依赖叶子；主工程与 ziyang 共用） |
 | outdir.py | ~80 | 输出目录（--out）解析与下发（零依赖叶子） |
+| syncmsg.py | ~25 | 旁路同步结构化状态 SyncMsg(ok/error)（零依赖叶子；pipeline 读属性不解析字符串） |

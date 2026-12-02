@@ -198,24 +198,31 @@ def _http_get_json(url: str, params: dict, referer: str, timeout: int = 6,
     headers = dict(EM_HEADERS, Referer=referer)
     session = _fresh_session() if fresh else _SESSION
     last_err = None
-    for attempt in range(max(1, retries)):
-        try:
-            assert_public_url(url)  # 含 DNS 解析：瞬时失败可重试
-            r = session.get(url, params=params, headers=headers, timeout=timeout)
-            r.raise_for_status()
-            j = r.json()
-            data = j.get("data")
-            if data is None:
-                raise EmptyDataError(f"响应无 data 字段: {str(j)[:120]}")
-            return data
-        except EmptyDataError:
-            # 「无数据」是上游的确定答复，不是瞬时故障：重试只会每只白等
-            # FETCH_RETRIES 次请求加 FETCH_SLEEP（此前落进下面的通配被重试）
-            raise
-        except Exception as e:
-            last_err = e
-            if attempt < retries - 1:
-                time.sleep(FETCH_SLEEP)
-    if fresh:
-        _drop_pooled_connections(session)
-    raise last_err
+    # 清池必须在 try/finally（复审#4）：此前成功返回与 EmptyDataError 都在
+    # _drop_pooled_connections 之前直接退出 → keep-alive 连接被下一次 fresh
+    # 请求复用，「换连接才算独立观测」的保证失效（东财不同连接返回不同历史
+    # 快照的场景下会反复拿到同一份不完整快照）。现在无论成功/无数据/重试
+    # 耗尽，fresh 请求结束一律清池。
+    try:
+        for attempt in range(max(1, retries)):
+            try:
+                assert_public_url(url)  # 含 DNS 解析：瞬时失败可重试
+                r = session.get(url, params=params, headers=headers, timeout=timeout)
+                r.raise_for_status()
+                j = r.json()
+                data = j.get("data")
+                if data is None:
+                    raise EmptyDataError(f"响应无 data 字段: {str(j)[:120]}")
+                return data
+            except EmptyDataError:
+                # 「无数据」是上游的确定答复，不是瞬时故障：重试只会每只白等
+                # FETCH_RETRIES 次请求加 FETCH_SLEEP（此前落进下面的通配被重试）
+                raise
+            except Exception as e:
+                last_err = e
+                if attempt < retries - 1:
+                    time.sleep(FETCH_SLEEP)
+        raise last_err
+    finally:
+        if fresh:
+            _drop_pooled_connections(session)

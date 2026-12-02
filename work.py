@@ -24,8 +24,11 @@ from report import write_report
 from termstyle import weekday_cn
 
 # 输出目录：统一走 outdir（--out / 环境变量 WSD_OUT_DIR 生效）——此前硬编码
-# "out"，与 main --out 分叉成两棵树（池存档/日历副本/vane 落盘各写各的）
-OUT_DIR = outdir.current()
+# "out"，与 main --out 分叉成两棵树（池存档/日历副本/vane 落盘各写各的）。
+# 必须用 configure 而非 current（复审#2）：current 只解析路径，不下发整树——
+# WSD_OUT_DIR 时主缓存/报告写自定义目录，但池存档/日历/vane/auction/ziyang
+# 仍写默认 out，继续污染默认生产树。
+OUT_DIR = outdir.configure(None)
 
 
 def _show_report(trade_date: dt.date, latest: dt.date, results, skipped, cands,

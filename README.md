@@ -177,9 +177,11 @@ python backfill.py
 |---|---|
 | `out/cache/{date}.pkl`（快照 + 日K + 结果打包在一起） | `out/cache/{date}.pkl`（元数据 + 结果）<br>`out/cache/{date}.spot.pkl`（全市场快照）<br>`out/cache/{date}.bars.pkl`（日K） |
 
-- `CACHE_VERSION` 由 **27 → 28** ⇒ **旧缓存整体作废**：升级后的**首次运行会
+- `CACHE_VERSION` 由 **27 → 29** ⇒ **旧缓存整体作废**：升级后的**首次运行会
   把窗口内 3 个交易日的数据整体重拉一遍**（实测多花 1~3 分钟，视接口速度）。
-  之后即恢复增量拼接的常规速度。
+  之后即恢复增量拼接的常规速度。（28=三分片；29=分片代际一致性：分片先写、
+  主文件最后写作为提交点，manifest 记 `spot_gen/bars_gen`，读端拒收代际不符
+  的分片——第二次写失败不再形成「新主文件 + 旧分片」的静默错配。）
 - 旧的单文件缓存 `cache_spot.pkl` / `cache_result.pkl` 会被自动清理。
 - 想手工确认：`ls out/cache/` 应看到同一天的 3 个文件。
 
@@ -193,9 +195,10 @@ python backfill.py
   ```
 - `--out` 的**默认值由 `"out"` 改为 `None`**（由环境变量 / 默认值决定）。行为等价，
   但脚本里读 `args.out` 的代码要注意它可能已是最终解析后的路径。
-- 三个命令行入口都带 `--out`：`main.py` / `backfill.py` / `calib/cli.py`；
-  `work.py`（交互菜单）没有 `--out` 参数，但同样走 `outdir.current()`，
-  因此**也会读 `WSD_OUT_DIR`**。四个入口的输出目录现已完全一致。
+- 四个命令行入口都带 `--out`：`main.py` / `backfill.py` / `calib/cli.py` /
+  `research_scan.py`；`work.py`（交互菜单）没有 `--out` 参数，但同样走
+  `outdir` 解析，因此**也会读 `WSD_OUT_DIR`**。各入口的输出目录现已完全一致。
+  `run_daily.bat` 的日志（`auto.log`）也落在 `WSD_OUT_DIR` 同一棵树下。
 - **相对路径按 CWD 解析**（当前工作目录），此前紫阳模块（ziyang）按仓库根解析 →
   `--out out2` 时两侧落到不同目录、互相看不见。现在统一为 CWD 基准。
 - `--out` 现已**整树透传**：池存档、日历副本、vane（台账/报告/换手库/模型工件）、
@@ -213,6 +216,8 @@ python backfill.py
 （`WSD_OFFLINE=1`，不联网、不拉行情）。本地复现：
 
 ```bash
+pip install -r requirements.txt
+pip install "pytest>=8" "ruff==0.17.1"   # dev 依赖不在 requirements.txt（与 CI 同版本）
 python -m pytest -q                    # 全量（个别用例要联网）
 WSD_OFFLINE=1 python -m pytest -q      # 与 CI 同口径（离线）
 python -m ruff check .                 # 静态检查

@@ -254,7 +254,8 @@ def train_success_rate(bars_cache: dict) -> dict:
         # 日级特征
         ztc = sum(1 for S2 in stocks.values()
                   if (i2 := S2["idx"].get(d)) is not None
-                  and np.isfinite(S2["hpct"][i2]) and S2["hpct"][i2] >= 9.5)
+                  and np.isfinite(S2["hpct"][i2])
+                  and S2["hpct"][i2] >= C.ZT_GENE_APPROX)
         d0 = (dt.date.fromisoformat(d) - dt.timedelta(days=7)).isoformat()
         seat_5d = sum(len(v) for k, v in netbuy.items() if d0 <= k < d)
         s_vals = [scores[k] for k in top3]

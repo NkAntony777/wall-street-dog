@@ -153,6 +153,14 @@ def build_rows(trade_date: dt.date, window: int = C.WINDOW) -> dict:
             continue
         rows = parse_pool("zt", raw)
         if not rows:
+            if raw:
+                # 非空 raw 但 0 行解析成功 = 接口格式漂移（真故障，可重试）。
+                # 复审#3：此前与合法空池混为一谈记入 empty_pool_days —— 板数 B
+                # 被低估，真 4/5 板股不进候选、永久漏记不可改写的台账。
+                # 只有 raw == []（上游明确答复该日无板）才是合法空池。
+                miss_days.append(iso)
+                fail_days.append(iso)
+                continue
             # 合法空池（上游答复「该日无板」）→ 该日**确实无板**，不是缺数据。
             # 2026-12-02 复审 B-14：此前把它也计入 miss_days → 主报告渲染
             # 「池缺日 N 天——板数可能被低估」，与「上游明确答复无该日数据」
@@ -163,16 +171,21 @@ def build_rows(trade_date: dt.date, window: int = C.WINDOW) -> dict:
         zt_by_day[iso] = {r["code"]: r for r in rows}
     today_iso = cal_str[-1]
     today_pool = zt_by_day.get(today_iso)
-    if today_pool is None:
-        return {"error": f"{today_iso} 涨停池拉取失败，本次筛选放弃（明日重跑）",
-                "miss_days": miss_days, "fail_days": fail_days,
-                "nodata_days": nodata_days, "empty_pool_days": empty_pool_days}
+    if today_pool is None and today_iso in empty_pool_days:
+        # 当日合法空池（复审#3）：上游明确答复今日无板 → 无候选是真实观测，
+        # 不是「拉取失败」。按空名单照常登记（主报告区块渲染「如实空缺」）。
+        print(f"  [提示] {today_iso} 涨停池上游答复合法空池——今日无候选，如实登记空名单")
+        today_pool = {}
     if fail_days:
         # 窗口内某日**取数失败**（断连/格式漂移，可重试）→ 本轮板数 B 可能被
         # 低估，真 4/5 板股会因此不进候选；台账一经写入不得改写（事后无法
         # 补记）→ 与「当日池取不到」同款处理：整体放弃当日登记，缺日留痕。
         return {"error": (f"窗口内涨停池取数失败（{'、'.join(fail_days)}）——"
                           f"本轮板数可能被低估，本次筛选放弃、不登记（可重试）"),
+                "miss_days": miss_days, "fail_days": fail_days,
+                "nodata_days": nodata_days, "empty_pool_days": empty_pool_days}
+    if today_pool is None:
+        return {"error": f"{today_iso} 涨停池拉取失败，本次筛选放弃（明日重跑）",
                 "miss_days": miss_days, "fail_days": fail_days,
                 "nodata_days": nodata_days, "empty_pool_days": empty_pool_days}
     # 本地换手库：把已经拿到的换手率存下来（涨停池各行 + 当日全市场快照，都是

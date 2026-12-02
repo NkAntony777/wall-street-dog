@@ -29,6 +29,7 @@ from __future__ import annotations
 import datetime as dt
 
 import clock
+from syncmsg import SyncMsg
 
 __all__ = ["daily_sync", "section_lines", "verify_pending"]
 __version__ = "2.0.0"
@@ -87,7 +88,9 @@ def daily_sync(trade_date: dt.date | None = None,
                                  error=built["error"])
         except Exception as e:                     # noqa: BLE001 留痕失败不阻断
             print(f"[风向标] 失败留痕写入异常（{type(e).__name__}: {e}）")
-        return f"风向标：{built['error']}"
+        # 结构化失败状态（复审#5）：普通字符串会被 pipeline 记成 ok:true，
+        # sync_status.json 失真、主报告失败提示不出现
+        return SyncMsg(f"风向标：{built['error']}", ok=False, error=built["error"])
     rows = built["rows"]
     if meta:
         try:

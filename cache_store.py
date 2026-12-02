@@ -22,8 +22,15 @@
 - 同一天内重复运行直接复用，不重复拉取；
 - 周末等非交易日窗口悬停，已有数据保留、不会失效；
 - 新交易日到来后窗口向前滚动，窗口外的旧日期自动清除；
-- **CACHE_VERSION 变更即整体作废旧缓存**：本版结构变更已升到 v28，
+- **CACHE_VERSION 变更即整体作废旧缓存**：本版结构变更已升到 v29，
   旧件按未缓存处理（重新拉取），不做格式迁移。
+
+代际一致性（v29，2026-12-02 复审#1）：分片与主文件不是同一次原子写——
+两次写之间进程退出/第二次写失败时，「新主文件 + 旧分片」会被 load 合并、
+被 cache_is_valid 放行 ⇒ 旧行情/旧日K 被静默当成新缓存复用。现在：
+  - 每次写分片生成唯一代际号 gen，**先写分片、后写主文件**（主文件=提交点）；
+  - 主文件携带 manifest（spot_gen / bars_gen），读端只认领代际号匹配的分片；
+  - 主文件缺失 = 该日写入从未提交 → 孤儿分片一律按未缓存处理。
 """
 from __future__ import annotations
 
@@ -32,6 +39,7 @@ import os
 import pickle
 import re
 import time
+import uuid
 from typing import Optional
 
 import clock
@@ -39,7 +47,7 @@ import fstore
 
 CACHE_SUBDIR = "cache"
 LEGACY_FILES = ("cache_spot.pkl", "cache_result.pkl")
-CACHE_VERSION = 28  # 缓存结构版本：指标/字段变化时 +1（v28: 拆分 spot/bars/results 三部件 + 读侧 memo）
+CACHE_VERSION = 29  # 缓存结构版本：指标/字段变化时 +1（v29: 分片代际号 gen/manifest，见 save_spot）
 
 # 缓存文件名形态：<YYYYMMDD>.pkl / <YYYYMMDD>.spot.pkl / <YYYYMMDD>.bars.pkl
 _DATE_FILE_RE = re.compile(r"^(\d{8})(\.(?:spot|bars))?\.pkl$")
@@ -161,19 +169,23 @@ def load(out_dir: str, date: dt.date) -> dict:
 
     返回的是**合并快照的浅拷贝**：调用方改返回值不会污染 memo；memo 内部的值
     （DataFrame 等）本身共享（不复制大对象）。
+
+    代际校验（复审#1）：主文件是提交点——缺失即该日从未提交，孤儿分片不认领；
+    分片代际号与主文件 manifest 不符（两次写之间中断的产物）同样不认领，
+    按未缓存处理触发重拉，杜绝「新主文件 + 旧分片」的静默复用。
     """
     parts = _parts(out_dir, date)
+    main = parts["main"]
+    if not main:
+        return {}
     # 主文件里的 spot/bars 一律不认领：v27 及更早的单文件缓存把三者塞在一起，
     # 结构变更后它们应当整体作废（CACHE_VERSION 已升），不能被当成有效缓存
-    merged = {k: v for k, v in parts["main"].items() if k not in ("spot", "bars")}
+    merged = {k: v for k, v in main.items() if k not in ("spot", "bars")}
     sp, br = parts["spot"], parts["bars"]
-    if sp and "spot" in sp:
+    if sp and "spot" in sp and sp.get("gen") and sp.get("gen") == main.get("spot_gen"):
         merged["spot"] = sp["spot"]
-    if br and "bars" in br:
+    if br and "bars" in br and br.get("gen") and br.get("gen") == main.get("bars_gen"):
         merged["bars"] = br["bars"]
-    if merged.get("version") is None:
-        # 主文件缺失时（理论不会：save_spot 也写主文件）退而取分件的版本号
-        merged["version"] = (sp or {}).get("version") or (br or {}).get("version")
     # **ts 取主文件的 ts**：旧版单文件时 save_spot / save_result 都写同一文件，
     # ts 是「最后一次写缓存」的时刻；分文件后主文件仍由这两个写函数更新，
     # 语义逐位保持（分件自带的 ts 不参与合并，否则分件的写入时刻会盖掉主文件
@@ -214,16 +226,24 @@ def save_spot(out_dir: str, date: dt.date, spot_df) -> None:
 
     分文件后：只写「元数据+结果」文件（清空结果）与「快照」文件——**不再
     重写日K 与旧结果**。
+
+    写序（复审#1）：**先分片、后主文件**（主文件=提交点），分片带唯一代际号
+    gen、主文件 manifest 记 spot_gen。第二次写失败/中途退出时，主文件仍是旧
+    代际 → 新分片被读端拒收，不会形成「新主文件 + 旧快照」的静默复用。
     """
     ts = time.time()
-    meta = {"date": date, "ts": ts, "version": CACHE_VERSION}
-    _write_pkl(file_path(out_dir, date), meta)
-    _write_pkl(spot_path(out_dir, date),
-               {"date": date, "ts": ts, "version": CACHE_VERSION, "spot": spot_df})
+    gen = uuid.uuid4().hex
     parts = _parts(out_dir, date)
+    prev = parts["main"]
+    spot_payload = {"date": date, "ts": ts, "version": CACHE_VERSION,
+                    "gen": gen, "spot": spot_df}
+    _write_pkl(spot_path(out_dir, date), spot_payload)
+    meta = {"date": date, "ts": ts, "version": CACHE_VERSION, "spot_gen": gen}
+    if prev.get("bars_gen"):
+        meta["bars_gen"] = prev["bars_gen"]   # 日K与哪份快照无关：保留其代际
+    _write_pkl(file_path(out_dir, date), meta)
     parts["main"] = dict(meta)
-    parts["spot"] = {"date": date, "ts": ts, "version": CACHE_VERSION,
-                     "spot": spot_df}
+    parts["spot"] = dict(spot_payload)
     parts["_stamps"] = _stamps(out_dir, date)
 
 
@@ -234,8 +254,14 @@ def save_result(out_dir: str, date: dt.date,
 
     分文件后：结果写主文件、日K 写分文件——**不再读写快照**（5000 行快照
     此前每次都被整包反序列化 + 重写一遍）。
+
+    写序（复审#1）：日K 分片先写（带代际号 gen）、主文件后写（提交点，
+    manifest 记 bars_gen）；快照代际 spot_gen 从上一版主文件保留——结果
+    更新不触碰快照分片，其代际必须原样延续，否则读端会把好快照拒收。
     """
     ts = time.time()
+    parts = _parts(out_dir, date)
+    prev = parts["main"]
     data = {
         "date": date, "ts": ts,
         "results": results, "skipped": skipped, "cands": cands,
@@ -243,19 +269,24 @@ def save_result(out_dir: str, date: dt.date,
     }
     if ctx is not None:
         data["ctx"] = ctx      # 市场环境（连板梯队/晋级率/赚钱效应），复盘复用
-    else:
+    elif "ctx" in prev:
         # ctx 缺省时保留上一版（与旧整包语义一致：update 不覆盖未给出的键）
-        prev = _parts(out_dir, date)["main"]
-        if "ctx" in prev:
-            data["ctx"] = prev["ctx"]
-    _write_pkl(file_path(out_dir, date), data)
-    parts = _parts(out_dir, date)
-    parts["main"] = dict(data)
+        data["ctx"] = prev["ctx"]
+    if prev.get("spot_gen"):
+        data["spot_gen"] = prev["spot_gen"]
+    bar_payload = None
     if bars is not None:
+        gen = uuid.uuid4().hex
         bar_payload = {"date": date, "ts": ts, "version": CACHE_VERSION,
-                       "bars": bars}
+                       "gen": gen, "bars": bars}
         _write_pkl(bars_path(out_dir, date), bar_payload)
-        parts["bars"] = bar_payload
+        data["bars_gen"] = gen
+    elif prev.get("bars_gen"):
+        data["bars_gen"] = prev["bars_gen"]
+    _write_pkl(file_path(out_dir, date), data)
+    parts["main"] = dict(data)
+    if bar_payload is not None:
+        parts["bars"] = dict(bar_payload)
     parts["_stamps"] = _stamps(out_dir, date)
 
 
@@ -309,7 +340,10 @@ def prune(out_dir: str, calendar: list[dt.date], trade_date: dt.date,
     原子写残留（2026-12-02 复审 B-10）：进程被强杀会留下
     `<date>.<pid>.<hex>.tmp.pkl` 之类的半成品——它们不匹配 _DATE_FILE_RE，
     此前滚动清理识别不到 → 每次强杀都在 out/cache/ 留垃圾。本函数顺带回收
-    这类临时名（只删 tmp 形态，日期在窗口内的也删——半成品没有保留价值）。
+    这类临时名，但**只回收明显陈旧的**（复审#6）：main/work 的 prune 都在
+    run_day 锁外，新鲜 tmp 可能属于正在写的并发进程——立即删除会让对方的
+    os.replace 失败（重试也可能再被删）。龄期门槛与运行锁同款
+    （fstore.LOCK_STALE_SECONDS）：长于最长复盘会话的 tmp 才可能是残留。
     """
     if not calendar:
         return
@@ -320,10 +354,17 @@ def prune(out_dir: str, calendar: list[dt.date], trade_date: dt.date,
     cache_dir = os.path.join(out_dir, CACHE_SUBDIR)
     if os.path.isdir(cache_dir):
         for f in os.listdir(cache_dir):
-            # ① 原子写残留的临时文件：无论日期一律回收（半成品无保留价值）
+            # ① 原子写残留的临时文件：只回收陈旧的（新鲜的可能是并发写者正在用）
             if _TMP_FILE_RE.match(f):
+                p = os.path.join(cache_dir, f)
                 try:
-                    os.remove(os.path.join(cache_dir, f))
+                    age = time.time() - os.path.getmtime(p)
+                except OSError:
+                    continue
+                if age <= fstore.LOCK_STALE_SECONDS:
+                    continue
+                try:
+                    os.remove(p)
                     print(f"  [清理] 原子写残留临时文件已删除: {f}")
                 except OSError:
                     pass

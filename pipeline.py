@@ -48,6 +48,10 @@ def sync_bypass_modules(trade_date: dt.date, calendar=None,
     **失败必须留痕**（2026-12-02）：此前失败只写 stdout，交付物 report_latest.txt
     里整个区块直接省略——读者分不清「今天没信号」与「模块挂了/数据缺了」。
     现在写 out/sync_status.json，报告渲染层据此明示失败模块。
+
+    成败判定读**结构化状态**（复审#5）：vane/auction 用 SyncMsg（str 子类）
+    携带 ok/error 属性；此前任何正常返回都记 ok:true，模块用普通字符串报告
+    的失败（「风向标：…放弃」「竞价采集⚠…」）被记成成功。不解析字符串措辞。
     """
     status = {"date": trade_date.isoformat(), "modules": {}}
     for tag, mod_name, wants_cal in _BYPASS_MODULES:
@@ -56,7 +60,11 @@ def sync_bypass_modules(trade_date: dt.date, calendar=None,
             kw = {"calendar": calendar} if (wants_cal and calendar) else {}
             msg = mod.daily_sync(trade_date, **kw)
             print(msg)
-            status["modules"][mod_name] = {"ok": True, "msg": str(msg)}
+            ok = bool(getattr(msg, "ok", True))
+            entry = {"ok": ok, "msg": str(msg)}
+            if not ok:
+                entry["error"] = str(getattr(msg, "error", None) or msg)
+            status["modules"][mod_name] = entry
         except Exception as e:                                 # noqa: BLE001
             print(f"[{tag}] 同步失败（{type(e).__name__}: {e}），主流程不受影响")
             status["modules"][mod_name] = {

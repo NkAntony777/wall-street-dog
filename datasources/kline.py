@@ -49,8 +49,11 @@ def _turnover_em(code: str, start: dt.date, end: dt.date) -> dict:
 
     异常口径（2026-12-01，与 fetch_daily 同款纪律）：
     - **源故障**（网络/主机不可达）→ 异常向上抛；
-    - **该股在此源无数据**（新股/停牌/代码不存在）→ 抛 EmptyDataError，
-      换源即可，不计源故障。
+    - **该股在此源无数据**（新股/停牌/代码不存在，klines 缺失/为空）→ 抛
+      EmptyDataError，换源即可，不计源故障；
+    - **格式漂移**（复审#9：klines 非空但零行可解析）→ 抛 RuntimeError 计入
+      源故障。此前与「无数据」混为 EmptyDataError → 上层当健康应答清熔断
+      计数 → 格式漂移永不熔断，候选持续按残缺换手数据通过或被挡。
     """
     params = {
         "secid": to_secid(code),
@@ -62,8 +65,9 @@ def _turnover_em(code: str, start: dt.date, end: dt.date) -> dict:
     data = _http_get_json(EM_KLINE_URL, params,
                           referer=f"https://quote.eastmoney.com/{code}.html",
                           retries=1)
+    klines = data.get("klines") or []
     out: dict = {}
-    for line in data.get("klines") or []:
+    for line in klines:
         p = str(line).split(",")
         if len(p) >= 11:
             try:
@@ -71,6 +75,9 @@ def _turnover_em(code: str, start: dt.date, end: dt.date) -> dict:
             except ValueError:                 # 停牌日等 "-" 占位
                 continue
     if not out:
+        if klines:
+            raise RuntimeError(f"东财日K格式漂移: {code} klines {len(klines)} 行"
+                               "零行可解析换手（列数/f61 口径变化）")
         raise EmptyDataError(f"东财日K无 {code} 的换手数据")
     return out
 
@@ -201,6 +208,9 @@ def _turnover_sina(code: str, start: dt.date, end: dt.date) -> dict:
         if v == v:
             out[str(d)[:10]] = 100.0 * v
     if not out:
+        if len(raw):
+            # 口径同 _turnover_em（复审#9）：非空但零行可解析 = 格式漂移，计源故障
+            raise RuntimeError(f"新浪日K格式漂移: {code} {len(raw)} 行零行可解析换手")
         raise EmptyDataError(f"新浪日K无 {code} 的换手数据")
     return out
 

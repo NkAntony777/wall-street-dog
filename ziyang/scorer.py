@@ -740,11 +740,13 @@ def _fit_model(X: np.ndarray, y: np.ndarray, meta: dict) -> dict:
     **xgboost 不可用（模块缺失/装不上）时回落 logistic**（与 vane/model.py 的
     try/except 兜底同款）：此前 _fit_xgb 内 `import xgboost` 无保护，
     ensure_model 直接抛 RuntimeError「模型不可用」→ 整条紫阳预判链失效
-    （2026-12-01 修复）。
+    （2026-12-01 修复）。复审#11：只有 ImportError（依赖不可用）才回落；
+    其余训练异常上抛——数据/环境故障不得被静默记成 logistic 口径，
+    台账按 model_backend 分层归因（见 ledger.accuracy_summary）。
     """
     if getattr(C, "MODEL_KIND", "logistic") != "xgb":
         coef, intercept = _fit_logistic(X, y)
-        meta.update({"ok": True,
+        meta.update({"ok": True, "kind": "logistic",
                      "coef": [round(float(v), 4) for v in coef],
                      "intercept": round(float(intercept), 4),
                      "backend": _fit_backend})
@@ -752,12 +754,12 @@ def _fit_model(X: np.ndarray, y: np.ndarray, meta: dict) -> dict:
     booster = None
     try:
         booster, device = _fit_xgb(X, y)
-    except Exception as e:                       # noqa: BLE001 xgb 不可用回落
+    except ImportError as e:                     # 仅依赖缺失回落（复审#11）
         meta["xgb_error"] = f"{type(e).__name__}: {e}"
         print(f"  [降级] XGBoost 不可用（{type(e).__name__}: {e}），回落 logistic")
     if booster is None:
         coef, intercept = _fit_logistic(X, y)
-        meta.update({"ok": True,
+        meta.update({"ok": True, "kind": "logistic",
                      "coef": [round(float(v), 4) for v in coef],
                      "intercept": round(float(intercept), 4),
                      "backend": _fit_backend})
@@ -969,16 +971,21 @@ def ensure_model(bars_cache: dict, name_map: dict, shares: dict) -> dict:
     if fresh.get("ok"):
         return fresh
     # 回退护栏（路线图#1）：只接受同版本/同特征集的旧模型——跨口径回退会让
-    # 生产分数与系数语义脱节（此前静默回退到任意旧模型）
+    # 生产分数与系数语义脱节（此前静默回退到任意旧模型）。
+    # 复审#12：还须工件可用——旧 meta 是 xgb 但 booster 已隔离（.corrupt）或
+    # 依赖缺失时返回它，只会把崩溃推迟到 score_rows 打分阶段；此处直接拒绝。
     if (meta and meta.get("ok")
             and meta.get("features") == LOGIT_FEATS
-            and meta.get("version") == MODEL_VERSION):
+            and meta.get("version") == MODEL_VERSION
+            and (meta.get("kind") != "xgb"
+                 or _booster_loadable(MODEL_XGB_JSON))):
         print(f"[{MODEL_VERSION}] 重训失败（{fresh.get('n_pos')} 正例），"
               f"沿用本月内旧模型（同口径）")
         return meta
     raise RuntimeError(
         f"模型不可用：重训失败（{fresh.get('n_pos')} 正例）且无同版本"
-        f"（{MODEL_VERSION}）旧模型——拒绝跨口径静默回退")
+        f"（{MODEL_VERSION}）可用旧模型（口径不符或 xgb 工件不可用）"
+        f"——拒绝静默回退")
 
 
 def score_rows(rows: list[dict], repeat_set: set,

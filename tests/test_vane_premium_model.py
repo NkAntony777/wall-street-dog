@@ -32,21 +32,15 @@ import vane.config as VC  # noqa: E402
 import vane.premium_model as PM  # noqa: E402
 
 
-def _network(fn):
-    """标记「需要外网」的用例：WSD_OFFLINE=1 时由 tests/conftest.py 跳过。
-
-    不直接写 @pytest.mark.network：本文件还要能当脚本直接跑
-    （python tests/test_vane_premium_model.py，见模块 docstring），顶层 import
-    pytest 会让没装 pytest 的环境直接 ImportError。收集期 pytest 一定已在
-    sys.modules 里（就是它自己在导入本模块），脚本模式则没有。
-
-    分到这组的是会走到真实数据层取数的用例（daily_shadow → premium_data →
-    东财/新浪）；它们离线不会断言失败，只是每条 6 秒超时 × 多源重取，CI 上不能留。
+def _stub_enrich():
+    """daily_shadow 唯一的真实取数触点 = _enrich_today_features（VM._window_days/
+    _load_pools → 日历/池网络）。测试行已自带 12 特征，桩成恒等即全离线
+    （复审#14：此前这 4 个用例被标 network，CI 离线跳过 → 生产失败隔离/层隔离/
+    影子 CSV 重建/forward 台账隔离失去回归保护）。返回原函数供 finally 还原。
     """
-    if "pytest" in sys.modules:
-        import pytest
-        return pytest.mark.network(fn)
-    return fn
+    orig = PM._enrich_today_features
+    PM._enrich_today_features = lambda trade_date, rows: [dict(r) for r in rows]
+    return orig
 
 
 VALIDATION = "2026-11-20"
@@ -255,11 +249,11 @@ def test_not_ready_gate():
 
 # ---------- 6. 生产失败隔离：数据层缺失/异常不阻断旧榜 ----------
 
-@_network
 def test_production_failure_isolation():
     tmp = tempfile.mkdtemp()
     saved = _patch_paths(tmp)
     orig_layer = PM._data_layer
+    orig_enrich = _stub_enrich()
     try:
         # 场景 1：数据层接缝缺失（模拟 premium_data 未交付）→ no_data_layer，旧榜照常
         PM._data_layer = lambda: None
@@ -277,6 +271,7 @@ def test_production_failure_isolation():
         assert rec2["A_top3"] == [] and rec2["B1_top3"]
     finally:
         PM._data_layer = orig_layer
+        PM._enrich_today_features = orig_enrich
         _uninstall_stub()
         _restore_paths(saved)
         shutil.rmtree(tmp, ignore_errors=True)
@@ -285,10 +280,10 @@ def test_production_failure_isolation():
 
 # ---------- 7. 层隔离：minute20 / approx_open 不混训，proxy 标 SCREENING ----------
 
-@_network
 def test_layer_isolation_and_screening_flag():
     tmp = tempfile.mkdtemp()
     saved = _patch_paths(tmp)
+    orig_enrich = _stub_enrich()
     try:
         minute = _make_records(n_days=12, layer="minute20", seed=1)
         proxy = _make_records(n_days=12, layer="approx_open", seed=2)
@@ -307,6 +302,7 @@ def test_layer_isolation_and_screening_flag():
         train_p = PM._train_subset(proxy + minute, VALIDATION, "approx_open")
         assert all(r["layer"] == "approx_open" for r in train_p)
     finally:
+        PM._enrich_today_features = orig_enrich
         _uninstall_stub()
         _restore_paths(saved)
         shutil.rmtree(tmp, ignore_errors=True)
@@ -401,10 +397,10 @@ def test_p2_demean_fit():
 
 # ---------- 10. 影子 CSV 全历史幂等重建 ----------
 
-@_network
 def test_shadow_csv_history_rebuild():
     tmp = tempfile.mkdtemp()
     saved = _patch_paths(tmp)
+    orig_enrich = _stub_enrich()
     try:
         _install_stub({"minute20": _make_records(n_days=12)})
         d1 = dt.date(2026, 11, 19)
@@ -424,6 +420,7 @@ def test_shadow_csv_history_rebuild():
             rows2 = list(_csv.DictReader(f))
         assert len(rows2) == len(rows)
     finally:
+        PM._enrich_today_features = orig_enrich
         _uninstall_stub()
         _restore_paths(saved)
         shutil.rmtree(tmp, ignore_errors=True)
@@ -475,10 +472,10 @@ def test_train_only_universe_arm():
 
 # ---------- sync_forward_ledger：成功触发 / 失败隔离留痕 / 缺接口静默 ----------
 
-@_network
 def test_sync_forward_ledger_isolation():
     tmp = tempfile.mkdtemp()
     saved = _patch_paths(tmp)
+    orig_enrich = _stub_enrich()
     calls = []
 
     def sync_ok():
@@ -502,6 +499,7 @@ def test_sync_forward_ledger_isolation():
         rec3 = PM.daily_shadow(dt.date(2026, 11, 20), _today_rows(), None)
         assert "sync_forward_ledger" not in rec3["note"]
     finally:
+        PM._enrich_today_features = orig_enrich
         _uninstall_stub()
         _restore_paths(saved)
         shutil.rmtree(tmp, ignore_errors=True)

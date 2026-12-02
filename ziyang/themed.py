@@ -213,7 +213,7 @@ def attach_theme_features(rows: list[dict], trade_date) -> None:
 # 或伤 RECALL 门或增益减半，不取。数据源与 themed 同池（deep4 历史 + 生产
 # ths_pool/），池文件缺失时特征列全缺失→中位数填充→安全回滚。
 _TP_FEATS = ("tp_touch", "tp_am")
-_TP_TOUCH_TH, _TP_SEAL_TH = 9.5, 9.8   # 触板=股性口径 9.5；封板=生产 9.8
+_TP_TOUCH_TH, _TP_SEAL_TH = C.ZT_GENE_APPROX, C.LIMIT_UP_APPROX   # 触板=股性口径；封板=生产（单一源，复审#16）
 
 
 def _parse_tp(s) -> tuple | None:

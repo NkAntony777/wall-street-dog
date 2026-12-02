@@ -401,8 +401,16 @@ def _bypass_failure_lines(out_dir: str, trade_date: dt.date) -> list[str]:
     if not bad:
         return []
     names = {"ziyang": "紫阳", "vane": "风向标", "auction": "竞价采集"}
-    txt = "、".join(f"{names.get(k, k)}（{e.split(':')[0]}）" for k, e in bad)
-    return [T.dim(f"  ⚠ 旁路模块同步失败：{txt} —— 相关区块可能缺失")]
+    # 每模块一行 + 摘要截断：结构化失败（复审#5）的 error 是整句中文描述，
+    # 不截断会撑破 100 显示列版面守卫；异常类错误仍取冒号前的异常名
+    lines = []
+    for k, e in bad:
+        summary = e.split(":")[0]
+        if len(summary) > 18:
+            summary = summary[:17] + "…"
+        lines.append(T.dim(f"  ⚠ 旁路模块同步失败：{names.get(k, k)}（{summary}）"
+                           " —— 相关区块可能缺失"))
+    return lines
 
 
 def _block(lines: list[str], cands: list[dict], title: str, note: str = "",
@@ -668,13 +676,11 @@ def write_report(results: list[dict], skipped: list[dict], cands: list[dict],
     # 94 行带 ESC），编辑器打开全是 [2m/[91m 噪音、grep 区块标题也要先剥码。
     # 彩色版通过第三个返回值交给调用方直接打印，不再读回文件。
     plain = T.strip_ansi(txt)
-    # 报告落盘失败不得炸掉整轮（网络与分析都跑完了，报告写不进去不该让整轮
-    # 白跑）——但必须**大声告警**，不能静默：用户得知道 report_latest.txt 是旧的。
-    try:
-        fstore.write_text(txt_path, plain)
-    except OSError as e:
-        print(f"  [错误] 报告落盘失败（{type(e).__name__}: {e}）：{txt_path}"
-              f" —— 本轮分析结果未写入文件，请检查目录权限/磁盘")
+    # 报告落盘失败必须**向上抛**（2026-12-02 复审#7）：此前只打印错误仍返回
+    # 路径，入口无条件打印「报告已生成」且退出码 0 —— 自动化会把磁盘上的旧
+    # 报告当成本轮结果。分析结果此时已存进滚动缓存（run_day 先 save_result），
+    # 抛出不会让整轮白跑：下次运行命中缓存，报告重写即可。
+    fstore.write_text(txt_path, plain)
 
     def _csv_row(r: dict) -> dict:
         row = {c: r.get(c, "") for c in CSV_COLUMNS}
@@ -693,10 +699,8 @@ def write_report(results: list[dict], skipped: list[dict], cands: list[dict],
 
     rows = [_csv_row(r) for r in results] + [_csv_row(r) for r in skipped]
     df_out = pd.DataFrame(rows, columns=CSV_COLUMNS)
-    try:
-        fstore.write_dataframe_csv(csv_path, df_out)  # 原子写，报告中途被杀不留半截 CSV
-    except OSError as e:
-        print(f"  [错误] 报告 CSV 落盘失败（{type(e).__name__}: {e}）：{csv_path}")
+    # CSV 与 TXT 同为必需输出：失败同样上抛（复审#7），不得静默留旧文件
+    fstore.write_dataframe_csv(csv_path, df_out)  # 原子写，报告中途被杀不留半截 CSV
 
     # 信号自动归档：滚动缓存只留 3 个交易日，历史信号必须落盘才能做事后胜率校准
     # （归档为每日证据资产，原子写防截断）
