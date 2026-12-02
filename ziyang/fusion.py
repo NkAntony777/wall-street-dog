@@ -27,10 +27,25 @@ import pandas as pd
 from . import config as C
 from . import features as F
 
-FUSION_DIR = os.path.join(C.ROOT, "out", "research", "fusion")
-FUSION_JSON = os.path.join(FUSION_DIR, "fusion_profile.json")
-FUSION_REPORT = os.path.join(FUSION_DIR, "report_latest.txt")
-PARTNER_DIR = os.path.join(FUSION_DIR, "partner_trades")
+
+def fusion_json() -> str:
+    """融合画像落盘路径（**运行时**取 config，--out 变更即时生效）。
+
+    复审 B-4：此前是模块级常量 + 硬编码 <ROOT>/out，--out D:\\foo 时融合产物
+    仍写进默认目录 → 与紫阳画像/台账分家成两棵树。
+    """
+    return os.path.join(C.FUSION_DIR, "fusion_profile.json")
+
+
+def fusion_report() -> str:
+    """融合文本报告落盘路径（运行时取，--out 变更即时生效）。"""
+    return os.path.join(C.FUSION_DIR, "report_latest.txt")
+
+
+def partner_dir() -> str:
+    """军团成员明细目录（运行时取，--out 变更即时生效）。"""
+    return C.FUSION_PARTNER_DIR
+
 
 _MB = C.MAIN_BOARD_PREFIXES   # 主板口径（包内单一源，此前 4 处手抄）
 _SINCE = dt.date(2026, 1, 1)
@@ -59,8 +74,8 @@ def squad_csv_paths() -> list[str]:
     """军团成员明细 CSV 绝对路径（scorer squad20 特征消费；缺失档跳过）。"""
     paths = []
     for s in active_squad().values():
-        p = (os.path.join(C.ROOT, "out", "research", "kaiyuan", "seat_trades.csv")
-             if s["csv"] is None else os.path.join(PARTNER_DIR, s["csv"]))
+        p = (C.KAIYUAN_TRADES_CSV
+             if s["csv"] is None else os.path.join(partner_dir(), s["csv"]))
         if os.path.exists(p):
             paths.append(p)
     return paths
@@ -83,13 +98,13 @@ def ensure_partner_trades() -> None:
 
     拉取后判空不落盘（与 update_seat_trades 同纪律），失败打印不静默。
     """
-    os.makedirs(PARTNER_DIR, exist_ok=True)
+    os.makedirs(partner_dir(), exist_ok=True)
     from .seatdata import last_trade_date
     lt = last_trade_date().isoformat()
     for name, s in active_squad().items():
         if s["csv"] is None:
             continue
-        path = os.path.join(PARTNER_DIR, s["csv"])
+        path = os.path.join(partner_dir(), s["csv"])
         if os.path.exists(path):
             try:
                 have = pd.read_csv(path, usecols=["交易日期"], encoding="utf-8-sig")
@@ -117,8 +132,8 @@ def squad_keys() -> dict[tuple, list[str]]:
     """{(日, 股): [同日净买的军团席位名]}。"""
     out: dict[tuple, list[str]] = {}
     for name, s in active_squad().items():
-        csv = (os.path.join(C.ROOT, "out", "research", "kaiyuan", "seat_trades.csv")
-               if s["csv"] is None else os.path.join(PARTNER_DIR, s["csv"]))
+        csv = (C.KAIYUAN_TRADES_CSV
+               if s["csv"] is None else os.path.join(partner_dir(), s["csv"]))
         if not os.path.exists(csv):
             continue                       # 动态成员：档未就位即跳过（不崩）
         ev = _dedupe_net_buys(csv)
@@ -129,8 +144,7 @@ def squad_keys() -> dict[tuple, list[str]]:
 
 def _zy_ignitions() -> pd.DataFrame:
     """紫阳点火事件（与画像同口径）。"""
-    df = pd.read_csv(os.path.join(C.ROOT, "out", "research", "ziyang",
-                                  "seat_trades.csv"),
+    df = pd.read_csv(os.path.join(C.ZIYANG_DIR, "seat_trades.csv"),
                      dtype={"股票代码": str}, encoding="utf-8-sig")
     df["交易日期"] = pd.to_datetime(df["交易日期"]).dt.date
     g = (df.groupby(["交易日期", "股票代码"], as_index=False)
@@ -245,7 +259,7 @@ def co_attack_stats() -> dict:
                     "partners": r.partners} for r in co.itertuples(index=False)],
         "note": "共击=紫阳点火∧军团同日净买；军团=relay_map 实测同日≥4次的游资型席位",
     }
-    fstore.write_json(FUSION_JSON, out, indent=2)
+    fstore.write_json(fusion_json(), out, indent=2)
     return out
 
 
@@ -268,7 +282,7 @@ def resonance(trade_date: dt.date | None = None) -> dict:
     from .seatdata import last_trade_date, load_seat_trades
 
     trade_date = trade_date or last_trade_date()
-    with open(FUSION_JSON, encoding="utf-8") as f:
+    with open(fusion_json(), encoding="utf-8") as f:
         fj = json.load(f)
     dists = (fj.get("eve") or {}).get("dist") or {}
     if not dists:
@@ -400,9 +414,9 @@ def main() -> int:
     fj = co_attack_stats()
     res = resonance()
     txt = render(fj, res)
-    fstore.write_text(FUSION_REPORT, txt)
+    fstore.write_text(fusion_report(), txt)
     print(txt)
-    print(f"\n→ {FUSION_JSON}\n→ {FUSION_REPORT}")
+    print(f"\n→ {fusion_json()}\n→ {fusion_report()}")
     return 0
 
 

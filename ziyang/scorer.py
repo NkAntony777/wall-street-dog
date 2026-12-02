@@ -26,6 +26,7 @@ import numpy as np
 import pandas as pd
 
 import fstore
+from trade_rules import limit_price
 
 from . import config as C
 from .seatdata import idx_on
@@ -72,7 +73,7 @@ MODEL_VERSION = "v3.1-compose"
 # ③ 横截面分组（Optiver 冠军）——已由 pct_mode 日内分位实现，无需额外改
 # ④ meta-abstain（理论席+实证席共识：弃低置信 30% 日）
 _MB = C.MAIN_BOARD_PREFIXES   # 主板口径（包内单一源，此前 4 处手抄）
-_ZT = 9.5          # 股性口径（zt60/maxlb60，生产 screen.build_universe 同为 9.5）
+_ZT = C.ZT_GENE_APPROX   # 股性口径（zt60/maxlb60，与生产 screen.build_universe 同源）
 _LB = C.LIMIT_UP_APPROX   # lianban 特征阈值（9.8，与生产 approx_lianban_series 一致）
 
 
@@ -393,14 +394,19 @@ def _stock_arrays(bars: pd.DataFrame) -> dict | None:
         return None
     c = df["close"]
     pct = (c / c.shift(1) - 1.0) * 100.0
-    is95 = (pct >= _ZT).fillna(False).astype(int)
+    # 2026-12-02 复审 B-15：变量原名 is95/lb95（数字直指 9.5 这个阈值字面量），
+    # 读代码要回查常量才知道是「股性口径」。改名自解释：
+    #   zt_gene     = 涨幅 ≥ ZT_GENE_APPROX(9.5%) 的**股性基因**标志（非连板口径）
+    #   zt_gene_lb  = 股性口径下的连板计数（喂 maxlb60 特征）
+    # 语义不变：阈值仍是 _ZT(9.5)，_LB(9.8) 的连板口径仍是 is_lb。
+    zt_gene = (pct >= _ZT).fillna(False).astype(int)
     # lianban 特征用生产阈值 9.8（路线图#1 修复点②；股性 zt60/maxlb60 保持 9.5）
     is_lb = (pct >= _LB).fillna(False).astype(int)
-    lb95, cnt = [], 0
-    for ok in is95:
+    zt_gene_lb, cnt = [], 0
+    for ok in zt_gene:
         cnt = cnt + 1 if ok else 0
-        lb95.append(cnt)
-    lb95 = pd.Series(lb95)
+        zt_gene_lb.append(cnt)
+    zt_gene_lb = pd.Series(zt_gene_lb)
     lb, cnt = [], 0
     for ok in is_lb:
         cnt = cnt + 1 if ok else 0
@@ -419,9 +425,9 @@ def _stock_arrays(bars: pd.DataFrame) -> dict | None:
         "volume": df["volume"].to_numpy(float),
         "turnover": df["turnover"].to_numpy(float),
         "lianban": lb.to_numpy(int),
-        "zt20": is95.rolling(20, min_periods=1).sum().to_numpy(float),
-        "zt60": is95.rolling(60, min_periods=5).sum().to_numpy(float),
-        "maxlb60": lb95.rolling(60, min_periods=5).max().to_numpy(float),
+        "zt20": zt_gene.rolling(20, min_periods=1).sum().to_numpy(float),
+        "zt60": zt_gene.rolling(60, min_periods=5).sum().to_numpy(float),
+        "maxlb60": zt_gene_lb.rolling(60, min_periods=5).max().to_numpy(float),
         "m5": (c / c.shift(5) - 1.0).to_numpy(float) * 100.0,
         "stir5": pct.rolling(5, min_periods=5).max().to_numpy(float),
         "pos20": ((c - lo20) / (hi20 - lo20)).fillna(0.5).to_numpy(float),
@@ -475,14 +481,20 @@ def _trade_dates_from_bars(stocks: dict, since: dt.date) -> list[str]:
     return sorted(days)
 
 
-_ZCL_CSV = os.path.join(C.ROOT, "out", "research", "fusion",
-                        "partner_trades", "10025390.csv")
+def _zcl_csv() -> str:
+    """知春路（10025390）席位明细路径（**运行时**取 config，--out 即时生效）。
+
+    复审 B-4：此前是模块级常量 + 硬编码 <ROOT>/out/...，--out D:\\foo 时知春路
+    标签源仍写进默认目录，与紫阳画像分家成两棵树。
+    """
+    return os.path.join(C.FUSION_PARTNER_DIR, "10025390.csv")
 
 
 def _refresh_zcl(max_age_hours: float = 20.0) -> None:
     """知春路明细刷新（联合目标的标签源，每日拉全量幂等覆盖；失败用旧档）。"""
-    if os.path.exists(_ZCL_CSV) and os.path.getmtime(_ZCL_CSV) > 0:
-        age_h = (dt.datetime.now().timestamp() - os.path.getmtime(_ZCL_CSV)) / 3600.0
+    zcl = _zcl_csv()
+    if os.path.exists(zcl) and os.path.getmtime(zcl) > 0:
+        age_h = (dt.datetime.now().timestamp() - os.path.getmtime(zcl)) / 3600.0
         if age_h < max_age_hours:
             return
     try:
@@ -492,7 +504,7 @@ def _refresh_zcl(max_age_hours: float = 20.0) -> None:
         buf = _io.StringIO()
         with redirect_stderr(buf):
             df = ak.stock_lhb_yyb_detail_em(symbol="10025390")
-        fstore.write_dataframe_csv(_ZCL_CSV, df)
+        fstore.write_dataframe_csv(zcl, df)
         print("[v2.2] 知春路明细已刷新（联合标签源）")
     except Exception as e:                      # noqa: BLE001 刷新失败退回旧档
         print(f"[v2.2] 知春路刷新失败（{type(e).__name__}），沿用旧档")
@@ -502,7 +514,7 @@ def _netbuy_calendar() -> dict[str, set]:
     """v2.2 联合目标标签：紫阳 ∪ 知春路（同门席位行为同源，deep4 扩靶席验证：
     迁移 recall 0.083>紫阳自身 0.070，联合命中日 16→21 且 p=0.325 不可区分）。"""
     frames = []
-    for path in (C.SEAT_TRADES_CSV, _ZCL_CSV):
+    for path in (C.SEAT_TRADES_CSV, _zcl_csv()):
         if os.path.exists(path):
             df = pd.read_csv(path, dtype={"股票代码": str}, encoding="utf-8-sig")
             df["交易日期"] = pd.to_datetime(df["交易日期"]).dt.strftime("%Y-%m-%d")
@@ -530,7 +542,7 @@ def _labels_covered_through() -> str:
     都不完整；任一份缺失/读坏则返回 ""（一律按未覆盖处理，本次续训跳过）。
     """
     latest = []
-    for path in (C.SEAT_TRADES_CSV, _ZCL_CSV):
+    for path in (C.SEAT_TRADES_CSV, _zcl_csv()):
         try:
             df = pd.read_csv(path, usecols=["交易日期"], encoding="utf-8-sig")
             latest.append(str(pd.to_datetime(df["交易日期"]).max())[:10])
@@ -719,6 +731,58 @@ def _fit_xgb(X: np.ndarray, y: np.ndarray):
         return booster, "cpu"
 
 
+def _fit_model(X: np.ndarray, y: np.ndarray, meta: dict) -> dict:
+    """按 MODEL_KIND 拟合模型并把结果写进 meta；返回 {"booster":…, "iso":…}。
+
+    v2.7（deep7 Round3）：XGBoost 主模型。booster 落 model_xgb.json，model.json
+    只存元数据（kind=xgb 标记，coef 留空）。
+
+    **xgboost 不可用（模块缺失/装不上）时回落 logistic**（与 vane/model.py 的
+    try/except 兜底同款）：此前 _fit_xgb 内 `import xgboost` 无保护，
+    ensure_model 直接抛 RuntimeError「模型不可用」→ 整条紫阳预判链失效
+    （2026-12-01 修复）。
+    """
+    if getattr(C, "MODEL_KIND", "logistic") != "xgb":
+        coef, intercept = _fit_logistic(X, y)
+        meta.update({"ok": True,
+                     "coef": [round(float(v), 4) for v in coef],
+                     "intercept": round(float(intercept), 4),
+                     "backend": _fit_backend})
+        return {"booster": None, "iso": None}
+    booster = None
+    try:
+        booster, device = _fit_xgb(X, y)
+    except Exception as e:                       # noqa: BLE001 xgb 不可用回落
+        meta["xgb_error"] = f"{type(e).__name__}: {e}"
+        print(f"  [降级] XGBoost 不可用（{type(e).__name__}: {e}），回落 logistic")
+    if booster is None:
+        coef, intercept = _fit_logistic(X, y)
+        meta.update({"ok": True,
+                     "coef": [round(float(v), 4) for v in coef],
+                     "intercept": round(float(intercept), 4),
+                     "backend": _fit_backend})
+        return {"booster": None, "iso": None}
+    meta.update({"ok": True, "kind": "xgb", "coef": [], "intercept": 0.0,
+                 "backend": f"xgb-{device}",
+                 "xgb_params": {k: v for k, v in C.XGB_PARAMS.items()}})
+    # v3.1 校准层：训练集预测上拟合 isotonic，断点落 iso.json（推理侧 np.interp
+    # 复原，免 sklearn 依赖）。合成= logit(iso(P)) + 冻结 log-LR。
+    iso = None
+    try:
+        import xgboost as _xgb
+        from sklearn.isotonic import IsotonicRegression as _IR
+        Ptr = booster.predict(_xgb.DMatrix(X))
+        ir = _IR(y_min=1e-6, y_max=1 - 1e-6).fit(Ptr, y)
+        iso = {"x": [round(float(v), 6) for v in ir.X_thresholds_],
+               "y": [round(float(v), 8) for v in ir.y_thresholds_],
+               "fitted_at": meta["trained_at"]}
+    except Exception as _e:                       # noqa: BLE001 校准失败→裸 logit 桥
+        iso = None
+        meta["iso_error"] = type(_e).__name__
+    meta["iso"] = bool(iso)
+    return {"booster": booster, "iso": iso}
+
+
 _XGB_BOOSTER_CACHE: dict = {}
 
 
@@ -784,9 +848,13 @@ def train(cutoff: dt.date, bars_cache: dict, name_map: dict, shares: dict,
                     r["_y"] = 1.0 if code in netbuy.get(vd, set()) else 0.0
                     # 一字剔除对称化：V 开盘 ≥ 昨收×1.10（−1厘容差）→ 正负例同删，
                     # 与 EXEC 主指标「一字槽两侧同剔」同口径；不设 exec_oo>0 子句
-                    # （真席位事件 ~4.9% 为负 exec，翻向=标签噪声）
-                    r["_yizi"] = float(S["open"][i + 1]) >= round(
-                        float(S["close"][i]) * 1.10, 2) - 0.001
+                    # （真席位事件 ~4.9% 为负 exec，翻向=标签噪声）。
+                    # 涨停价口径统一走 trade_rules.limit_price（整数分四舍五入的
+                    # 唯一实现）：此前自算 round(close*1.10, 2) 在昨收尾数 5 分
+                    # 的价位上低一分 → 「开盘=低一分那一档」也被当一字剔除，
+                    # 0.01~999.99 元网格上误剔 1231 个价位（只多剔不会少剔）。
+                    r["_yizi"] = float(S["open"][i + 1]) >= limit_price(
+                        float(S["close"][i])) - 0.001
             rows.append(r)
         if not rows:
             continue
@@ -835,33 +903,8 @@ def train(cutoff: dt.date, bars_cache: dict, name_map: dict, shares: dict,
     if len(y) == 0 or y.sum() < min_pos:
         meta["ok"] = False
         return meta
-    if getattr(C, "MODEL_KIND", "logistic") == "xgb":
-        # v2.7（deep7 Round3）：XGBoost 主模型。booster 落 model_xgb.json，
-        # model.json 只存元数据（kind=xgb 标记，coef 留空）。
-        booster, device = _fit_xgb(X, y)
-        meta.update({"ok": True, "kind": "xgb", "coef": [], "intercept": 0.0,
-                     "backend": f"xgb-{device}",
-                     "xgb_params": {k: v for k, v in C.XGB_PARAMS.items()}})
-        # v3.1 校准层：训练集预测上拟合 isotonic，断点落 iso.json（推理侧
-        # np.interp 复原，免 sklearn 依赖）。合成= logit(iso(P)) + 冻结 log-LR。
-        try:
-            import xgboost as _xgb
-            from sklearn.isotonic import IsotonicRegression as _IR
-            Ptr = booster.predict(_xgb.DMatrix(X))
-            ir = _IR(y_min=1e-6, y_max=1 - 1e-6).fit(Ptr, y)
-            iso = {"x": [round(float(v), 6) for v in ir.X_thresholds_],
-                   "y": [round(float(v), 8) for v in ir.y_thresholds_],
-                   "fitted_at": meta["trained_at"]}
-        except Exception as _e:                   # noqa: BLE001 校准失败→裸 logit 桥
-            iso = None
-            meta["iso_error"] = type(_e).__name__
-        meta["iso"] = bool(iso)
-    else:
-        coef, intercept = _fit_logistic(X, y)
-        meta.update({"ok": True,
-                     "coef": [round(float(v), 4) for v in coef],
-                     "intercept": round(float(intercept), 4),
-                     "backend": _fit_backend})
+    fitted = _fit_model(X, y, meta)
+    booster, iso = fitted["booster"], fitted["iso"]
     if persist:
         os.makedirs(MODEL_DIR, exist_ok=True)
         # 旧口径存档（改动四④）：月度重训首日新旧 top3 diff 的对照物；

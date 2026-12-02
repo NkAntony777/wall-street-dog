@@ -10,6 +10,7 @@ from typing import Optional
 
 import fstore
 
+import clock
 from config import EXCLUDE_ST, MAIN_BOARD_PREFIXES
 from .http import (EM_HEADERS, EM_POOL_BASE, EmptyDataError, _http_get_json,
                    _SESSION)
@@ -108,6 +109,10 @@ def parse_pool(kind: str, raw) -> list[dict]:
 
     部分行解析失败同样计数告警：接口格式半变（如一半行缺 c 键）时若静默丢弃，
     连板数/行业家数/晋级率会悄悄失真——这正是本项目要防的静默降级。
+
+    **注意 raw=None（取数失败）与 raw=[]（合法空池）在这里被抹平成同一个 []**：
+    调用方若只看返回值就无法区分「该日无板」与「该日没拉到」。需要区分的调用方
+    （vane.screen.build_rows）改用 pool_raw + pool_status 两个入口。
     """
     rows = []
     dropped = 0
@@ -267,6 +272,14 @@ def fill_industry_local(cands: list[dict], extras: dict[str, dict],
 _POOL_MEMO: dict = {}   # 进程内池缓存：同一 (kind, date) 只拉一次。
                         # mood 序列/fetch_pool_extras/backfill 会重复请求相同日期的池。
 
+# 取数状态：'ok' 拿到池行（可能是合法空池 []）/ 'nodata' 上游明确答复无该日
+# 数据（非交易日、超出东财保留期）/ 'error' 真故障（断连、格式漂移）/ 'unknown'
+# 未取过。**与 pool_raw 的返回值互补**：pool_raw 用 None 同时表示「失败」与
+# 「合法空池」，上层无法区分——取数失败与「该日无板」被抹平为同一个 []，
+# 后果是窗口内历史日拉失败 → 板数 B 低估 → 真 4/5 板股不进候选 → 不进不可
+# 改写的预注册台账（事后无法补记）。
+_POOL_STATUS: dict = {}
+
 # 池本地存档：<kind>_<date>.json。东财历史池有两个坑，都靠它兜——
 # ① 在线只保留约 3 周；② 阵发性地返回不完整的旧快照：2026-11-25 实测 11-19 有
 #   20% 的请求只有 17/23 行（少的是尾盘才封板的票），几分钟后又恢复。每次运行新建
@@ -277,6 +290,21 @@ _POOL_MEMO: dict = {}   # 进程内池缓存：同一 (kind, date) 只拉一次�
 POOL_ARCHIVE = os.path.join("out", "archive", "pools")
 _POOL_PATHS = {"zt": "/getTopicZTPool", "zb": "/getTopicZBPool"}
 _POOL_RECHECK = 3        # 在线行数不足响应自报总数时，最多换新连接重取几次
+
+
+def set_out_dir(out_dir: str) -> None:
+    """随 --out 重算池存档路径（此前硬编码 "out"，两套池历史互相看不见）。"""
+    global POOL_ARCHIVE
+    POOL_ARCHIVE = os.path.join(out_dir, "archive", "pools")
+
+
+def pool_status(kind: str, date: str) -> str:
+    """某 (kind, date) 的取数状态：ok / nodata / error / unknown。
+
+    与 pool_raw 配套使用：pool_raw 返回 None 时，用它判断这次是「上游明确
+    没有该日数据」（nodata，永久不可得）还是「真故障」（error，可重试）。
+    """
+    return _POOL_STATUS.get((kind, date), "unknown")
 
 
 def _pool_code(row) -> str:
@@ -324,14 +352,17 @@ def _load_pool_archive(kind: str, date: str) -> list:
 
 
 def _is_intraday(date: str) -> bool:
-    """date 是今天且未到收盘缓冲：此刻的池是盘中状态，不能当收盘结果存档。"""
+    """date 是今天且未到收盘缓冲：此刻的池是盘中状态，不能当收盘结果存档。
+
+    走**北京时间**（clock.now_cn）：此前用宿主机本地钟，非北京时区时整体平移。
+    """
     from config import AFTER_CLOSE_BUFFER_MINUTES
     try:
         d = dt.datetime.strptime(date, "%Y%m%d").date()
     except ValueError:
         return False
-    return d == dt.date.today() and dt.datetime.now().time() < dt.time(
-        15, AFTER_CLOSE_BUFFER_MINUTES)
+    now = clock.now_cn()
+    return d == now.date() and now.time() < dt.time(15, AFTER_CLOSE_BUFFER_MINUTES)
 
 
 def _fetch_pool(kind: str, date: str, fresh: bool = False):
@@ -384,7 +415,9 @@ def pool_raw(kind: str, date: str):
             print(f"  [提示] {kind}池 {date} 在线不可用（{err}），改用本地存档"
                   f"（{len(stored)} 行）")
             _POOL_MEMO[key] = stored
+            _POOL_STATUS[key] = "ok"      # 有存档 = 有可用数据
             return stored
+        _POOL_STATUS[key] = "nodata" if err == "nodata" else "error"
         if err != "nodata":                   # 预期内的「无该日数据」不刷屏
             print(f"  [提示] {kind}池 {date} 拉取失败（{err}），该日按缺池处理")
         return None
@@ -415,6 +448,7 @@ def pool_raw(kind: str, date: str):
     # 成功结果进 memo（空池 [] 也是合法结果）。失败不进：瞬时断连若被进程级永久
     # 缓存，mood 多日循环中该日会永远判空且无重试机会
     _POOL_MEMO[key] = merged
+    _POOL_STATUS[key] = "ok"
     return merged
 
 

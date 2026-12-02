@@ -25,6 +25,7 @@ import os
 
 import fstore
 import pandas as pd
+from trade_rules import limit_price
 
 from . import config as C
 from .seatdata import (get_bars, load_bars_cache, next_bar_after, now_cn,
@@ -151,6 +152,20 @@ def register(trade_date: dt.date, predictions: list[dict],
 # config.py 成本迁移注释块。
 
 
+def _limit_price_up(prev_close: float) -> float:
+    """涨停价（昨收 ×1.10，交易所四舍五入到分）——口径唯一实现见 trade_rules。
+
+    单独成函数是为了让「本模块确实走统一取整口径」可被网格测试直接钉住
+    （tests/test_logic.py::test_ziyang_limit_price_matches_trade_rules）。
+    """
+    return limit_price(prev_close)
+
+
+def _trigger_price_up5(prev_close: float) -> float:
+    """+5% 突破触发价（昨收 ×1.05）——与涨停价同一取整口径（整数分四舍五入）。"""
+    return limit_price(prev_close, 0.05)
+
+
 def _fill_exec(r: dict, bars: pd.DataFrame) -> None:
     """R5 执行模拟（扣费后净值，双边成本 EXEC_COST_ROUND_TRIP=0.152%；问题席
     deep3 定义。2026-09-26 成本口径迁移日起新核验行直接扣费；迁移日前核验的
@@ -162,6 +177,11 @@ def _fill_exec(r: dict, bars: pd.DataFrame) -> None:
     exec_brk5 = 核验日 +5% 突破价买（开盘高于触发则按开盘）→ 次日开盘卖
     exec_flag = ok / 一字 / 未触发 / 待T+2 / 无数据
     一字判定=开盘价≥涨停价(昨收×1.10 四舍五入到分)-1厘。
+    涨停价与 +5% 触发价**统一走 trade_rules.limit_price**（整数分四舍五入的唯一
+    实现）：此前此处用 round(prev*1.10, 2) 自算，与 trade_rules 口径分叉——
+    0.01~999.99 元网格上 1231 个价位低一分（全是昨收尾数 5 分的价位，如
+    2.05 → 交易所 2.26、此处算 2.25），真实可成交的准一字开盘被误判为「一字
+    买不进」→ exec_oo 置空，系统性少计可成交交易，污染 EXEC 主指标。
     """
     try:
         vd = r.get("verify_date")
@@ -179,7 +199,7 @@ def _fill_exec(r: dict, bars: pd.DataFrame) -> None:
         vhigh = float(bars["high"].iloc[j])
         prev = float(bars["close"].iloc[j - 1])
         nopen = float(bars["open"].iloc[j + 1])
-        limit = round(prev * 1.10, 2)
+        limit = _limit_price_up(prev)
         flag = "ok"
         if vopen >= limit - 0.001:
             r["exec_oo"] = ""
@@ -187,7 +207,7 @@ def _fill_exec(r: dict, bars: pd.DataFrame) -> None:
         elif vopen > 0:
             r["exec_oo"] = round((nopen / vopen - 1.0) * 100.0
                                  - C.EXEC_COST_ROUND_TRIP, 2)
-        trig = round(prev * 1.05, 2)
+        trig = _trigger_price_up5(prev)
         if vhigh >= trig:
             entry = max(vopen, trig)
             if entry >= limit - 0.001:
@@ -250,7 +270,8 @@ def verify(today: dt.date | None = None,
         vdate, vpct = nxt
         # 当日 LHB 约 17~19 点才发布：T+1 就是今天且未到 19:30 时先不核验，
         # 否则席位明细缺今日行会把「它买了」误判成 miss 并冻结
-        if vdate == today.isoformat() and now_cn().time() < dt.time(19, 30):
+        if (vdate == today.isoformat()
+                and now_cn().time() < dt.time(*C.LHB_PUBLISH_TIME)):
             continue
         vpct = vpct if vpct is not None else float("nan")
         ev = seat_trades[(seat_trades["交易日期"] == dt.date.fromisoformat(vdate))

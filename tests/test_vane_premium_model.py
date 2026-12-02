@@ -31,6 +31,24 @@ sys.path.insert(0, ROOT)
 import vane.config as VC  # noqa: E402
 import vane.premium_model as PM  # noqa: E402
 
+
+def _network(fn):
+    """标记「需要外网」的用例：WSD_OFFLINE=1 时由 tests/conftest.py 跳过。
+
+    不直接写 @pytest.mark.network：本文件还要能当脚本直接跑
+    （python tests/test_vane_premium_model.py，见模块 docstring），顶层 import
+    pytest 会让没装 pytest 的环境直接 ImportError。收集期 pytest 一定已在
+    sys.modules 里（就是它自己在导入本模块），脚本模式则没有。
+
+    分到这组的是会走到真实数据层取数的用例（daily_shadow → premium_data →
+    东财/新浪）；它们离线不会断言失败，只是每条 6 秒超时 × 多源重取，CI 上不能留。
+    """
+    if "pytest" in sys.modules:
+        import pytest
+        return pytest.mark.network(fn)
+    return fn
+
+
 VALIDATION = "2026-11-20"
 FEAT_DEFAULTS = {"B": 4, "span": 4, "breaks": 0, "seal_ratio": 0.3,
                  "fbt_min": 570, "log_close": 1.1, "log_ltsz": 1.5,
@@ -237,6 +255,7 @@ def test_not_ready_gate():
 
 # ---------- 6. 生产失败隔离：数据层缺失/异常不阻断旧榜 ----------
 
+@_network
 def test_production_failure_isolation():
     tmp = tempfile.mkdtemp()
     saved = _patch_paths(tmp)
@@ -266,6 +285,7 @@ def test_production_failure_isolation():
 
 # ---------- 7. 层隔离：minute20 / approx_open 不混训，proxy 标 SCREENING ----------
 
+@_network
 def test_layer_isolation_and_screening_flag():
     tmp = tempfile.mkdtemp()
     saved = _patch_paths(tmp)
@@ -322,6 +342,45 @@ def test_artifact_roundtrip_and_fallback():
     print("PASS artifact_roundtrip_and_fallback")
 
 
+# ---------- 8b. 版本不符的旧工件必须被拒（2026-12-02 复审 B-8） ----------
+
+def test_old_version_artifact_rejected():
+    """语义变更必须升版：版本不符的工件不得被判「可用」。
+
+    2026-12-02 复审 B-8：premium_model._sigmoid 从「把 logit 当概率裁剪」
+    改成真正的 sigmoid → 特征尺度从 ~[0.50,0.73] 变成 ~[0.05,0.95]，**语义
+    变了**。而 _artifact_ready 只查 version/features/coef 长度 → 版本号不变时
+    **旧工件会被判「可用」并在新语义下打分，静默错配**。
+
+    本用例钉住：① 现行版本号已升（不再是 premium-11-*）；② 旧版本号写的工件
+    一律被 _artifact_ready 拒掉；③ score_rows 对被拒工件不写分（回落 None）。
+    """
+    tmp = tempfile.mkdtemp()
+    saved = _patch_paths(tmp)
+    try:
+        recs = _make_records(n_days=12)
+        art = PM.fit(recs, VALIDATION, kind="P1", layer="minute20")
+        PM.save_artifact(art)
+        loaded = PM.load_artifact()
+        assert PM._artifact_ready(loaded)
+        assert loaded["version"] == VC.PREMIUM_VERSION
+        assert VC.PREMIUM_VERSION != "premium-11-ridge10", \
+            "sigmoid 语义变更后必须升版（旧工件会被错配打分）"
+
+        # 旧版本号的工件 → 必须被拒
+        stale = dict(art)
+        stale["version"] = "premium-11-ridge10"
+        assert not PM._artifact_ready(stale), "旧版本工件不得被判可用"
+
+        # 被拒工件 → score_rows 不写分（回落 None），不抛错
+        rows = PM.score_rows(_today_rows(), stale)
+        assert all(r.get("premium_score") is None for r in rows), rows
+    finally:
+        _restore_paths(saved)
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("PASS old version artifact rejected")
+
+
 # ---------- 9. P2 截面去均值：y_mean 回加，分数有限 ----------
 
 def test_p2_demean_fit():
@@ -342,6 +401,7 @@ def test_p2_demean_fit():
 
 # ---------- 10. 影子 CSV 全历史幂等重建 ----------
 
+@_network
 def test_shadow_csv_history_rebuild():
     tmp = tempfile.mkdtemp()
     saved = _patch_paths(tmp)
@@ -415,6 +475,7 @@ def test_train_only_universe_arm():
 
 # ---------- sync_forward_ledger：成功触发 / 失败隔离留痕 / 缺接口静默 ----------
 
+@_network
 def test_sync_forward_ledger_isolation():
     tmp = tempfile.mkdtemp()
     saved = _patch_paths(tmp)
@@ -448,6 +509,14 @@ def test_sync_forward_ledger_isolation():
 
 
 def main():
+    # 运行目录隔离（2026-12-02 复审 B-1）：脚本入口此前**没有任何**输出目录
+    # 隔离——数据层会取交易日历，日历副本因而写进真实 out/（实测每次运行都
+    # 重写 out/trade_calendar.txt）。与 pytest 入口（tests/conftest.py）同源：
+    # 都走 outdir.configure 整树下发。
+    import tempfile
+
+    import outdir
+    outdir.configure(tempfile.mkdtemp(prefix="zc_premium_out_"))
     test_target_is_regression_not_promotion()
     test_purge_embargo_boundary()
     test_old_promo_and_finite_boundary()
@@ -456,6 +525,7 @@ def main():
     test_production_failure_isolation()
     test_layer_isolation_and_screening_flag()
     test_artifact_roundtrip_and_fallback()
+    test_old_version_artifact_rejected()
     test_p2_demean_fit()
     test_shadow_csv_history_rebuild()
     test_report_render_shadow_block()

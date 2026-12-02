@@ -45,28 +45,41 @@ WINDOW_META = os.path.join("out", "research", "window.json")
 LIMIT_APPROX = LIMIT_UP_APPROX      # 涨停收盘判定近似（config 单一源）
 MAINBOARD = MAIN_BOARD_PREFIXES     # 主板前缀（config 单一源；曾有 3 份手抄漂移风险）
 
+# 输出目录（随 --out 走；此前硬编码 "out"：主流程用 --out 时研究数据仍写进
+# 默认目录，两棵树互相看不见）
+_OUT_DIR = "out"
+
+
+def _apply_paths(out_dir: str) -> None:
+    global KLINES, EVENTS, WINDOW_META
+    KLINES = os.path.join(out_dir, "research", "klines.pkl")
+    EVENTS = os.path.join(out_dir, "research", "events.csv")
+    WINDOW_META = os.path.join(out_dir, "research", "window.json")
+
+
+def set_out_dir(out_dir: str) -> None:
+    """随 --out 重算落盘路径（主流程以子进程方式调本脚本，需显式传 --out）。"""
+    global _OUT_DIR
+    _OUT_DIR = out_dir
+    _apply_paths(out_dir)
+
 
 def universe() -> list[tuple[str, str]]:
     """主板非ST名单（代码, 名称）：取最近一份本地快照缓存。"""
     import cache_store
-    cache_dir = os.path.join("out", "cache")
+    out_dir = _OUT_DIR
     spot = None
-    if os.path.isdir(cache_dir):
-        for f in sorted(os.listdir(cache_dir), reverse=True):
-            if not f.endswith(".pkl"):
-                continue
-            try:
-                day = dt.datetime.strptime(f[:-4], "%Y%m%d").date()
-            except ValueError:
-                continue
-            c = cache_store.load("out", day)
-            if c.get("spot") is not None:
-                spot = c["spot"]
-                break
+    for day in reversed(cache_store.cached_dates(out_dir)):
+        c = cache_store.load(out_dir, day)
+        if c.get("spot") is not None:
+            spot = c["spot"]
+            break
     if spot is None:
         raise RuntimeError("无本地快照缓存（先运行一次 main.py 建立名单）")
     out = []
-    for _, r in spot.iterrows():
+    # 5000 行：不用 iterrows（≈0.5~1.5s/次）——同项目 pipeline/ledger 已改用
+    # to_dict("records")，本模块此前漏改
+    for r in spot.to_dict("records"):
         code = str(r.get("code", "")).zfill(6)
         name = str(r.get("name", ""))
         if not code.startswith(MAINBOARD):
@@ -466,7 +479,9 @@ def main():
     ap.add_argument("--stats-only", action="store_true", help="只重算统计")
     ap.add_argument("--price-check", action="store_true",
                     help="低价口径修复：取不复权K线算复权因子，修正事件日 close 后重验低价因子")
+    ap.add_argument("--out", default="out", help="输出目录（默认 out）")
     args = ap.parse_args()
+    set_out_dir(args.out)
     if args.price_check:
         price_check()
         return

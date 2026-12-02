@@ -38,8 +38,18 @@ import pandas as pd
 from . import config as C
 from .seatdata import probe_yyb_code
 
-LEGION_JSON = os.path.join(C.ROOT, "out", "research", "fusion", "legion.json")
-RELAY_RAW = os.path.join(C.ROOT, "out", "research", "fusion", "_relay_fresh_raw.json")
+def legion_json() -> str:
+    """军团状态档路径（**运行时**取 config，--out 变更即时生效）。
+
+    复审 B-4：此前硬编码 <ROOT>/out/research/fusion，--out 时军团状态仍写进
+    默认目录，与融合画像/紫阳画像分家成两棵树。
+    """
+    return os.path.join(C.FUSION_DIR, "legion.json")
+
+
+def relay_raw() -> str:
+    """relay 原始档路径（运行时取，--out 变更即时生效）。"""
+    return os.path.join(C.FUSION_DIR, "_relay_fresh_raw.json")
 
 MEMBER_N = 5              # 军团定额
 EVIDENCE_WINDOW = 90      # 证据回看（自然日）
@@ -72,13 +82,14 @@ def load_state() -> dict:
     名单一起抹掉，事后无从追查。占用类读失败（OSError）照常抛出——调用方按
     「进化失败、沿用现有名单」处理，不得在没读到旧状态时回写。
     """
-    if os.path.exists(LEGION_JSON):
+    lj = legion_json()
+    if os.path.exists(lj):
         try:
-            with open(LEGION_JSON, encoding="utf-8") as f:
+            with open(lj, encoding="utf-8") as f:
                 return json.load(f)
         except ValueError as e:            # JSON 解析/解码失败 = 内容坏了
             try:
-                os.replace(LEGION_JSON, LEGION_JSON + ".corrupt")
+                os.replace(lj, lj + ".corrupt")
             except OSError:
                 pass
             print(f"[军团] legion.json 损坏（{type(e).__name__}），已隔离为 "
@@ -89,7 +100,7 @@ def load_state() -> dict:
 
 def _save_state(state: dict) -> None:
     state["updated_at"] = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    fstore.write_text(LEGION_JSON,
+    fstore.write_text(legion_json(),
                       json.dumps(state, ensure_ascii=False, indent=2, default=str))
 
 
@@ -105,10 +116,9 @@ def _seat_cofires(code: str, ign: pd.DataFrame) -> set[tuple]:
 
     西大街（10046745）走 kaiyuan 专属档；其余在 partner_trades/。
     """
-    csv = (os.path.join(C.ROOT, "out", "research", "kaiyuan", "seat_trades.csv")
+    csv = (C.KAIYUAN_TRADES_CSV
            if code == "10046745"
-           else os.path.join(C.ROOT, "out", "research", "fusion",
-                             "partner_trades", f"{code}.csv"))
+           else os.path.join(C.FUSION_PARTNER_DIR, f"{code}.csv"))
     if not os.path.exists(csv):
         return set()
     from .fusion import _dedupe_net_buys
@@ -153,8 +163,7 @@ def _evidence(cofires: set[tuple], ign: pd.DataFrame, asof: dt.date,
 # ---------------------------------------------------------------- 拉取
 def _ensure_member_csv(code: str) -> bool:
     """成员明细 CSV 就位（无则拉全量；与 fusion 拉取同纪律：空/失败不落盘）。"""
-    from .fusion import PARTNER_DIR
-    path = os.path.join(PARTNER_DIR, f"{code}.csv")
+    path = os.path.join(C.FUSION_PARTNER_DIR, f"{code}.csv")
     if os.path.exists(path):
         return True
     try:
@@ -311,9 +320,9 @@ def review(force: bool = False, today: dt.date | None = None) -> str:
 
 def _probe_sample(name: str) -> tuple[str, str]:
     """从 relay raw 取该席位的一个 (股票代码, 日期) 样本（探码入参）。"""
-    if not os.path.exists(RELAY_RAW):
+    if not os.path.exists(relay_raw()):
         return "", ""
-    df = pd.read_json(RELAY_RAW, convert_dates=False)
+    df = pd.read_json(relay_raw(), convert_dates=False)
     df["code"] = df["code"].astype(str).str.zfill(6)
     hit = df[df["partner"] == name]
     if not len(hit):
@@ -325,9 +334,9 @@ def _probe_sample(name: str) -> tuple[str, str]:
 def _seed_challengers(exclude: set[str]) -> dict[str, dict]:
     """挑战者池种子：relay raw 同日榜非通道席位（剔除在任），探码入池。"""
     out: dict[str, dict] = {}
-    if not os.path.exists(RELAY_RAW):
+    if not os.path.exists(relay_raw()):
         return out
-    df = pd.read_json(RELAY_RAW, convert_dates=False)
+    df = pd.read_json(relay_raw(), convert_dates=False)
     df["code"] = df["code"].astype(str).str.zfill(6)
     z = df[(df["seat"] == "ziyang") & (df["tag"] == "cur")
            & ~df["partner"].apply(lambda n: any(c in n for c in CHANNELS))
@@ -351,14 +360,13 @@ def active_squad() -> dict[str, dict]:
     members = state.get("members") or {}
     if members:
         # 有档案即用现役成员（哪怕暂缺 1 席——回退陈旧兜底反而失真）
-        from .fusion import PARTNER_DIR
         out = {}
         for n, m in members.items():
             code = m.get("code")
             if code == "10046745":          # 西大街走 kaiyuan 专属档
                 out[n] = {"code": code, "csv": None}
                 continue
-            csv = os.path.join(PARTNER_DIR, f"{code}.csv")
+            csv = os.path.join(C.FUSION_PARTNER_DIR, f"{code}.csv")
             out[n] = {"code": code,
                       "csv": (f"{code}.csv" if os.path.exists(csv) else None)}
         return out

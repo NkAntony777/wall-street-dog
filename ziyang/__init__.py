@@ -44,6 +44,8 @@ def daily_sync(trade_date: dt.date | None = None) -> str:
     """
     import time as _time
 
+    import clock
+    from . import config as C
     from . import ledger
     from .profile import build_profile
     from .screen import predict
@@ -55,8 +57,12 @@ def daily_sync(trade_date: dt.date | None = None) -> str:
     trade_date = trade_date or anchor
     if trade_date != anchor:
         return f"紫阳同步跳过（{trade_date} 非最新已收盘交易日）"
-    today = dt.date.today()
-    if trade_date == today and now_cn().time() < dt.time(15, 5):
+    # 2026-12-02 复审 B-2：日期基准改北京日（clock.cn_today()），与 now_cn()
+    # 的时刻同源。此前用宿主机本地日 dt.date.today()：宿主机非北京时区时
+    # （北京 00:00~08:00 = UTC 前一天 16:00~24:00）两者差一天 → 盘中守卫
+    # 判错（该跑时跳过 / 不该跑时照跑）。
+    today = clock.cn_today()
+    if trade_date == today and now_cn().time() < dt.time(*C.AFTER_CLOSE_TIME):
         return "紫阳同步跳过（盘中，收盘后运行）"
 
     t: dict = {}
