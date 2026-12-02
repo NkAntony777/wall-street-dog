@@ -101,6 +101,11 @@ def _restore_paths(saved):
         setattr(VC, k, v)
 
 
+# stub 安装时保存的真实 premium_data（sys.modules 原值, vane 包属性原值）；
+# _uninstall_stub 据此原样还原。None = 当前无 stub 占用（复审#9）。
+_REAL_PD = None
+
+
 def _install_stub(records_by_layer=None, raise_load=False, sync_fn=None):
     mod = types.ModuleType("vane.premium_data")
 
@@ -115,18 +120,44 @@ def _install_stub(records_by_layer=None, raise_load=False, sync_fn=None):
     mod.load_labels = load_labels
     if sync_fn is not None:
         mod.sync_forward_ledger = sync_fn
-    sys.modules["vane.premium_data"] = mod
     # 同步包属性：`from . import premium_data` 会优先取包属性，仅换 sys.modules
     # 会让 stub 被真实模块绕过（跨文件共跑时隔离失效）。
     import vane as _vane
+    global _REAL_PD
+    if _REAL_PD is None:
+        # 首次安装才保存真实模块（sys.modules 原值 + 包属性原值）；同一用例内
+        # 重复安装（换 sync_fn）不覆盖，否则会把上一个 stub 误当真实模块存下。
+        _REAL_PD = (sys.modules.get("vane.premium_data"),
+                    getattr(_vane, "premium_data", None))
+    sys.modules["vane.premium_data"] = mod
     setattr(_vane, "premium_data", mod)
     return mod
 
 
 def _uninstall_stub():
-    sys.modules.pop("vane.premium_data", None)
+    """还原真实模块对象（复审#9），而非一删了之。
+
+    此前只 pop sys.modules + delattr：真实模块被丢弃，跨文件共跑时
+    test_vane_premium_data 持有的 PD 与 sys.modules 不再同一，后续 import
+    触发重导入（重跑导入副作用、丢模块级状态）。现在按安装时保存的原值
+    原样还原（对象同一性）；未曾安装/真实模块本不存在时退回旧的移除行为。
+    """
+    global _REAL_PD
     import vane as _vane
-    if hasattr(_vane, "premium_data"):
+    if _REAL_PD is None:
+        sys.modules.pop("vane.premium_data", None)
+        if hasattr(_vane, "premium_data"):
+            delattr(_vane, "premium_data")
+        return
+    real_mod, real_attr = _REAL_PD
+    _REAL_PD = None
+    if real_mod is not None:
+        sys.modules["vane.premium_data"] = real_mod
+    else:
+        sys.modules.pop("vane.premium_data", None)
+    if real_attr is not None:
+        setattr(_vane, "premium_data", real_attr)
+    elif hasattr(_vane, "premium_data"):
         delattr(_vane, "premium_data")
 
 
@@ -506,6 +537,86 @@ def test_sync_forward_ledger_isolation():
     print("PASS sync_forward_ledger_isolation")
 
 
+def test_stub_uninstall_restores_real_module():
+    """stub 卸载须原样还原真实模块对象，而非删除（复审#9）。
+
+    此前 _uninstall_stub 只 pop sys.modules + delattr：真实模块被丢弃，跨文件
+    共跑时 test_vane_premium_data 持有的 PD 与 sys.modules 不再同一，后续
+    import 触发重导入（重跑导入副作用、丢模块级状态）。现在安装时保存真实
+    模块、卸载时按原值还原（对象同一性）；同一用例内重复安装不覆盖已存真实件。
+    """
+    import vane as _vane
+    import vane.premium_data as real_pd          # 确保真实模块已导入
+
+    before_mod = sys.modules.get("vane.premium_data")
+    before_attr = getattr(_vane, "premium_data", None)
+    assert before_mod is real_pd, (before_mod, real_pd)
+    try:
+        stub = _install_stub({})
+        assert sys.modules["vane.premium_data"] is stub
+        assert _vane.premium_data is stub
+        # 重复安装（换 sync_fn）不得把上一个 stub 误当真实模块存下
+        stub2 = _install_stub({}, sync_fn=lambda: None)
+        assert sys.modules["vane.premium_data"] is stub2
+        _uninstall_stub()
+        assert sys.modules.get("vane.premium_data") is before_mod, \
+            "真实模块对象须原样还原（同一性）"
+        assert getattr(_vane, "premium_data", None) is before_attr
+        assert sys.modules["vane.premium_data"] is real_pd
+    finally:
+        _uninstall_stub()
+    print("PASS stub uninstall restores real module")
+
+
+def test_conftest_teardown_restores_override():
+    """conftest 整树重定向夹具 teardown 须把 _override 复位为测试前原值（复审#9）。
+
+    此前 teardown 顺序颠倒（先 _override=prev_override 再 configure(...)）：
+    configure 内部 `_override = out_dir or None`，当测试前 _override 为 None
+    （纯净未下发态）时走 configure(prev_eff) 分支 → _override 被重置成
+    prev_eff 而非 None，进程级纯净态再也回不去。本测试直接驱动 conftest 夹具
+    生成器（setup→teardown），断言 teardown 后 _override 还原为 None。
+    """
+    import importlib.util
+    import inspect
+    from pathlib import Path
+
+    import outdir
+
+    spec = importlib.util.spec_from_file_location(
+        "_cf_under_test", os.path.join(ROOT, "tests", "conftest.py"))
+    cf = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cf)
+    fn = cf._redirect_runtime_dirs
+    # pytest.fixture 包装（8.4+/9 为 FixtureFunctionDefinition）→ 解包取生成器
+    while not inspect.isgeneratorfunction(fn):
+        nxt = getattr(fn, "__wrapped__", None) or getattr(fn, "_fixture_function", None)
+        if nxt is None or nxt is fn:
+            break
+        fn = nxt
+    assert inspect.isgeneratorfunction(fn), fn
+
+    prev_override, prev_eff = outdir._override, outdir.resolve(None)
+    tmp = tempfile.mkdtemp()
+    try:
+        outdir._override = None                # 模拟测试前「未下发」纯净态
+        pristine_eff = outdir.resolve(None)    # env 或默认 "out"
+        gen = fn(Path(tmp), None)              # 夹具体未用 monkeypatch
+        next(gen)                              # setup → configure(tmp)
+        assert outdir._override == tmp, outdir._override
+        try:
+            next(gen)                          # teardown（finally 还原）
+        except StopIteration:
+            pass
+        assert outdir._override is None, outdir._override   # 修复点：复位为 None
+        assert outdir.resolve(None) == pristine_eff
+    finally:
+        outdir._override = prev_override
+        outdir.configure(prev_eff)
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("PASS conftest teardown restores override")
+
+
 def main():
     # 运行目录隔离（2026-12-02 复审 B-1）：脚本入口此前**没有任何**输出目录
     # 隔离——数据层会取交易日历，日历副本因而写进真实 out/（实测每次运行都
@@ -529,6 +640,8 @@ def main():
     test_report_render_shadow_block()
     test_train_only_universe_arm()
     test_sync_forward_ledger_isolation()
+    test_stub_uninstall_restores_real_module()
+    test_conftest_teardown_restores_override()
     print("\npremium11 溢价影子模型测试全部通过")
 
 

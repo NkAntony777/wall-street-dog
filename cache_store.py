@@ -273,7 +273,13 @@ def save_result(out_dir: str, date: dt.date,
         # ctx 缺省时保留上一版（与旧整包语义一致：update 不覆盖未给出的键）
         data["ctx"] = prev["ctx"]
     if prev.get("spot_gen"):
-        data["spot_gen"] = prev["spot_gen"]
+        # 只继承「分片在盘且代际匹配」的 spot_gen（复审#1）：save_spot 失败/
+        # 两次写中断后，旧 main 的 spot_gen 可能指向已被覆盖或缺失的分片，盲目
+        # 继承会提交「新结果 + 旧/缺快照」。不匹配则不写 spot_gen，读端按缺快照
+        # 作废重拉（cache_is_valid 拒绝 manifest 引用但缺失的分片）。
+        sp = parts["spot"]
+        if sp and "spot" in sp and sp.get("gen") == prev["spot_gen"]:
+            data["spot_gen"] = prev["spot_gen"]
     bar_payload = None
     if bars is not None:
         gen = uuid.uuid4().hex

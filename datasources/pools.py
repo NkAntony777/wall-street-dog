@@ -442,11 +442,19 @@ def pool_raw(kind: str, date: str):
               f"（在线 {n_rows} 行 / 存档 {n_stored} 行），本次未更新存档")
     elif not live and len(_pool_codes(merged)) > n_stored:
         fstore.write_json(_archive_path(kind, date), merged)
-    if tc is not None and len(_pool_codes(merged)) < tc:
-        print(f"  [涨停池⚠] {kind} {date} 名单不完整：{len(_pool_codes(merged))}/{tc} 行"
-              f"（多次重取仍未取全），该日连板数可能被低估")
-    # 成功结果进 memo（空池 [] 也是合法结果）。失败不进：瞬时断连若被进程级永久
-    # 缓存，mood 多日循环中该日会永远判空且无重试机会
+    n_merged = len(_pool_codes(merged))
+    if not live and tc is not None and tc > 0 and n_merged < tc:
+        # 自报总数 tc>0 但重取+存档合并后仍不足（含 0/tc）＝取数不完整，**不是**
+        # 合法空池（复审#5）：此前只打印告警仍返回 merged 且 status=ok → 历史日
+        # 进 empty_pool_days、板数被低估、台账永久漏记/错记。只有明确 tc==0 才是
+        # 合法空池。不足按真故障返回 None+error，让 screen 计入 fail_days 放弃登记。
+        # 盘中预览（live）不追完整，partial 照常返回，不在此列。
+        print(f"  [涨停池⚠] {kind} {date} 名单不完整：{n_merged}/{tc} 行"
+              f"（多次重取仍未取全）——按取数失败处理，该日放弃登记（可重试）")
+        _POOL_STATUS[key] = "error"
+        return None
+    # 成功结果进 memo（tc==0 的空池 [] 是合法结果）。失败不进：瞬时断连若被进程级
+    # 永久缓存，mood 多日循环中该日会永远判空且无重试机会
     _POOL_MEMO[key] = merged
     _POOL_STATUS[key] = "ok"
     return merged

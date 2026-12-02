@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import os
+import sys
 
 # 时段常量取自**根级零依赖叶子** clock（与本模块已 import 的 fstore 同级），
 # 不引入主 config —— 模块隔离是刻意设计（见模块 docstring）。clock 只依赖
@@ -80,6 +81,19 @@ def _bind_paths() -> None:
     DEEP4_DIR = os.path.join(ZIYANG_DIR, "deep4")
     KAIYUAN_TRADES_CSV = os.path.join(RESEARCH_DIR, "kaiyuan", "seat_trades.csv")
     ARCHIVE_DIR = os.path.join(_OUT_ROOT, "archive")    # 信号日名单/周期序列来源
+
+    # 子模块导入期路径常量随席位/--out 重绑（复审#7）：scorer/seatdata/poolmodel
+    # 在各自 import 时按当时的 DATA_DIR 算定模型/快照/日历/THS 池路径；若它们
+    # 先于本函数被导入（研究脚本/测试/主流程提前 import），不重绑就会读写旧输出
+    # 树。只重绑**已导入**的子模块（sys.modules 判定）——不在此强制 import，
+    # 避免循环依赖，也避免把未用到的子模块拖进进程。未导入者其 import 时自然会
+    # 读到已更新的 DATA_DIR，无需在此处理。
+    for _sub in ("scorer", "seatdata", "poolmodel"):
+        _mod = sys.modules.get(f"{__package__}.{_sub}")
+        if _mod is not None:
+            _rebind = getattr(_mod, "_rebind_paths", None)
+            if _rebind is not None:
+                _rebind()
 
 
 def use_seat(key: str) -> None:

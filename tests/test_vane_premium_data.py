@@ -321,6 +321,67 @@ def test_settled_legacy_label_promo_backfilled():
     print("PASS settled legacy label promo backfilled")
 
 
+def test_settled_proxy_promo_backfilled_when_daily_k_fails():
+    """已结算 proxy 行回填不受今日日K成功门控（复审#8）。
+
+    此前 settled-proxy 的 old_promo_p 回填被关在 `if px["net_ret"] is not None`
+    门内：今日日K断连/缺开盘 → 重算不出 net_ret → 回填永不触发，升级前结算的
+    proxy 行永久缺特征 → 训练层整行剔除。minute20 层回填本就无条件，两层须同
+    口径。本测试令重跑日K失败（fetch_daily 抛错），断言 proxy 行仍被回填、
+    结果字段逐位不动。
+    """
+    feats = {"span": 4, "breaks": 0, "seal_ratio": 0.31, "fbt_min": 93,
+             "log_close": 2.3, "log_ltsz": 20.1, "mkt_height": 5,
+             "mkt_two_plus": 12, "ind_zt_count": 3, "ind_max_b": 4,
+             "height_trend": 1.0}
+    tmp, restore = _make_env()
+    try:
+        PD.record_signal(SIG, [_row("600001", 1, **feats)],
+                         now=dt.date(2026, 11, 20))
+        day_map = {"20261123": day_points(10.0), "20261124": day_points(10.5)}
+        bars = _fake_bars({EXEC: 10.0, EXIT: 10.5})
+        PD.collect_due(today=dt.date(2026, 11, 25), calendar=CAL,
+                       fetch_minute=_fake_minute(day_map), fetch_daily=bars)
+        # 构造「升级前」状态：快照只有 model_score、两层已结算标签 old_promo_p 为空
+        upath = PD._universe_path(SIG)
+        snap = PD.fstore.read_json(str(upath))
+        for r in snap["rows"]:
+            r["old_promo_p"] = None
+        PD.fstore.write_json(str(upath), snap)
+        labels = PD._load_labels()
+        assert len(labels) == 2, labels            # minute20 + approx_open
+        keep = {}
+        for r in labels:
+            assert r["exit_status"] == "exited", r
+            r["old_promo_p"] = ""
+            keep[(r["layer"], r["code"])] = (
+                r["net_ret"], r["exit_status"], r["entry_status"],
+                r["unresolved_flag"])
+        PD._save_labels(labels)
+
+        # ── 重跑：今日日K断连（fetch_daily 抛错，proxy 重算不出 net_ret）──
+        def _boom(code, today=None):
+            raise RuntimeError("日K断连")
+
+        stats = PD.collect_due(today=dt.date(2026, 11, 26), calendar=CAL,
+                               fetch_minute=_fake_minute(day_map),
+                               fetch_daily=_boom)
+        # 两层都回填（此前 proxy 被 net_ret 门挡住 → 只回填 minute20=1）
+        assert stats["promo_backfilled"] == 2, stats
+        after = PD._load_labels()
+        assert len(after) == 2, after
+        want = PD._sigmoid(0.6)                    # 快照 model_score=0.6 → logit 还原
+        for r in after:
+            assert abs(float(r["old_promo_p"]) - want) < 1e-9, r
+            assert (r["net_ret"], r["exit_status"], r["entry_status"],
+                    r["unresolved_flag"]) == keep[(r["layer"], r["code"])], r
+        proxy = next(r for r in after if r["layer"] == "approx_open")
+        assert abs(float(proxy["old_promo_p"]) - want) < 1e-9, proxy
+    finally:
+        restore()
+    print("PASS settled proxy promo backfilled when daily k fails")
+
+
 def test_record_signal_roundtrip_freeze_and_features():
     tmp, restore = _make_env()
     try:
@@ -706,6 +767,7 @@ def main():
     test_production_path_fills_old_promo_p_and_trains()
     test_settled_row_not_overwritten_after_window_slides_out()
     test_settled_legacy_label_promo_backfilled()
+    test_settled_proxy_promo_backfilled_when_daily_k_fails()
     test_record_signal_roundtrip_freeze_and_features()
     test_collect_due_settled_flow_and_proxy_isolation()
     test_one_word_unfilled_is_settled_cash_slot()

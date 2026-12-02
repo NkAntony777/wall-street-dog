@@ -261,7 +261,10 @@ def daily_sync(trade_date: dt.date | None = None, calendar: list | None = None,
 
     cal = calendar if calendar is not None else trade_calendar()
     if not cal:
-        return "竞价采集跳过（交易日历不可用，无法确定信号日）"
+        # 空日历＝未采集完成（结构化失败，复审#5）：此前普通 str 被 pipeline
+        # 记成 ok:true，报告分不清「正常跳过」与「日历不可用导致没采」
+        return SyncMsg("竞价采集跳过（交易日历不可用，无法确定信号日）",
+                       ok=False, error="交易日历不可用，无法确定信号日")
     anchor = resolve_trade_date(None, calendar=cal)
     trade_date = trade_date or anchor
     if trade_date != anchor:

@@ -915,35 +915,40 @@ def collect_due(today: dt.date | None = None,
 
             # ── proxy approx_open（独立层，日 K 仅供筛选；臂不变，layer 区分）──
             if include_proxy:
+                pkey = (sig_iso, row["code"], "approx_open")
+                settled_proxy = by_key.get(pkey)
+                # 已结算 proxy 行的 old_promo_p 回填**不受今日日K成功门控**
+                # （复审#8）：与 minute20 层同口径——只要该 proxy 行已结算，
+                # 无论今日能否重算出 net_ret（日K缺失/缺开盘/请求失败），都
+                # 选择性补齐缺失的 old_promo_p。此前回填被关在 net_ret 门内，
+                # 日K取不到时升级前结算的 proxy 行永久缺特征 → 训练层整行剔除。
+                # 回填只用信号日快照 row、不依赖今日 bars，故置于 try 之外。
+                if _is_settled_label(settled_proxy):
+                    if _backfill_promo(settled_proxy, row):
+                        stats["promo_backfilled"] += 1
                 try:
                     bars = fetch_daily(row["code"], today)
                     px = approx_open_from_bars(
                         bars, exec_d.isoformat(),
                         exit_d.isoformat() if exit_d else "")
                     if px["net_ret"] is not None:
-                        proxy_row = dict(label)
-                        proxy_row.update({
-                            "layer": "approx_open",
-                            "arm": UNIFIED_ARM,
-                            "entry_status": "filled",
-                            "exit_status": "exited",
-                            "unresolved_flag": 0, "carry_flag": 0,
-                            "buy_vwap": None, "sell_vwap_20m": None,
-                            "gross_ret": px["gross_ret"],
-                            "net_ret": px["net_ret"],
-                            "exec_open": px["exec_open"],
-                            "exit_open": px["exit_open"],
-                            "complete": True,
-                            "note": "proxy open-open 仅筛选，不入 minute20 门",
-                        })
-                        pkey = (sig_iso, row["code"], "approx_open")
-                        # 已结算的 proxy 行同样不被覆盖（口径同 minute20 层）；
-                        # 缺 old_promo_p 选择性回填（复审#8，两层同口径）
-                        settled_proxy = by_key.get(pkey)
-                        if _is_settled_label(settled_proxy):
-                            if _backfill_promo(settled_proxy, row):
-                                stats["promo_backfilled"] += 1
-                        else:
+                        # 已结算的 proxy 行不被重算结果覆盖（口径同 minute20 层）
+                        if not _is_settled_label(settled_proxy):
+                            proxy_row = dict(label)
+                            proxy_row.update({
+                                "layer": "approx_open",
+                                "arm": UNIFIED_ARM,
+                                "entry_status": "filled",
+                                "exit_status": "exited",
+                                "unresolved_flag": 0, "carry_flag": 0,
+                                "buy_vwap": None, "sell_vwap_20m": None,
+                                "gross_ret": px["gross_ret"],
+                                "net_ret": px["net_ret"],
+                                "exec_open": px["exec_open"],
+                                "exit_open": px["exit_open"],
+                                "complete": True,
+                                "note": "proxy open-open 仅筛选，不入 minute20 门",
+                            })
                             by_key[pkey] = proxy_row
                         stats["proxy_rows"] += 1
                 except Exception as e:                           # noqa: BLE001

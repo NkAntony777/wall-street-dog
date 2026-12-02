@@ -4734,12 +4734,12 @@ def test_fetch_turnover_mixed_source_failure_propagates():
 
 
 def test_turnover_format_drift_counts_as_source_failure():
-    """换手源格式漂移必须计入熔断（复审#9）。
+    """换手源三态区分（复审#9/#4/#6）。
 
-    东财 HTTP 200、klines 非空但所有行缺有效 f61（列数漂移/全占位）：此前抛
-    EmptyDataError → 上层当「健康但该股无数据」清 _DEAD → 格式漂移永不熔断。
-    现在「非空但零行可解析」抛源故障、计入连续失败；klines 缺失/为空仍是
-    健康无数据（EmptyDataError），不计故障。
+    - 列数漂移（非空 klines 零行结构合法）/ 全 nan/inf（结构合法但零有限值）
+      → 源故障 RuntimeError，计入熔断；
+    - klines 缺失/为空、或结构合法但 f61 全为 "-" 停牌占位（整段停牌）
+      → 健康无数据 EmptyDataError，**不计故障**（复审#4 修正此前误判）。
     """
     import shutil
     import tempfile
@@ -4762,17 +4762,32 @@ def test_turnover_format_drift_counts_as_source_failure():
             raise AssertionError("格式漂移不得判成健康无数据")
         except RuntimeError:
             pass
-        # ② 非空 klines、f61 全占位 → 同样源故障
+        # ② 非空 klines、结构合法（11 列）但 f61 全为 "-" 停牌占位 → 整段停牌，
+        #    合法但无数据（EmptyDataError），**不计源故障**（复审#4 修正：此前
+        #    把全停牌误判为格式漂移 → 累积在线源熔断）
         K._http_get_json = lambda url, params, **kw: {
             "klines": ["2026-11-10,1,2,3,4,5,6,7,8,9,-",
                        "2026-11-11,1,2,3,4,5,6,7,8,9,-"]}
         try:
             K._turnover_em("600001", d0, d1)
-            raise AssertionError("格式漂移应抛源故障")
-        except EmptyDataError:
-            raise AssertionError("格式漂移不得判成健康无数据")
+            raise AssertionError("全停牌应抛 EmptyDataError")
         except RuntimeError:
+            raise AssertionError("全停牌（f61 全 '-'）不得判成源故障/格式漂移")
+        except EmptyDataError:
             pass
+        # ②b 结构合法、f61 全为 nan/inf（可解析但非有限）→ 数值污染＝源故障
+        #     （复审#6：math.isfinite 过滤后零有限值，按格式漂移计熔断）
+        for bad in ("nan", "inf"):
+            K._http_get_json = lambda url, params, **kw: {
+                "klines": [f"2026-11-10,1,2,3,4,5,6,7,8,9,{bad}",
+                           f"2026-11-11,1,2,3,4,5,6,7,8,9,{bad}"]}
+            try:
+                K._turnover_em("600001", d0, d1)
+                raise AssertionError("全非有限值应抛源故障")
+            except EmptyDataError:
+                raise AssertionError("nan/inf 污染不得判成健康无数据")
+            except RuntimeError:
+                pass
         # ③ klines 缺失/为空 → 仍是健康无数据（EmptyDataError），没改坏
         for payload in ({"klines": []}, {}):
             K._http_get_json = lambda url, params, **kw: payload
@@ -4824,6 +4839,76 @@ def test_turnover_format_drift_counts_as_source_failure():
         VT._DEAD.clear()
         shutil.rmtree(tmp, ignore_errors=True)
     print("PASS turnover format drift counts as source failure")
+
+
+def test_turnover_sina_schema_and_finite_gaps():
+    """新浪换手 schema/有限值漏口（复审#6）。
+
+    - 非空 DataFrame 缺 turnover 列 → 格式漂移 RuntimeError（此前 EmptyDataError
+      被当健康无数据清熔断）；空表缺列仍是 EmptyDataError。
+    - inf 此前经 `v == v` 漏进结果 → 现按 math.isfinite 过滤；全 inf → 源故障。
+    """
+    import datasources.kline as K
+    from datasources.http import EmptyDataError
+
+    d0, d1 = dt.date(2026, 11, 10), dt.date(2026, 11, 12)
+    keep_ak = K.ak
+
+    class _MissingColAK:
+        @staticmethod
+        def stock_zh_a_daily(symbol, start_date, end_date, adjust):
+            return pd.DataFrame({"date": ["2026-11-10"], "close": [10.0]})
+
+    class _EmptyMissingColAK:
+        @staticmethod
+        def stock_zh_a_daily(symbol, start_date, end_date, adjust):
+            return pd.DataFrame({"date": [], "close": []})
+
+    class _InfAK:
+        @staticmethod
+        def stock_zh_a_daily(symbol, start_date, end_date, adjust):
+            return pd.DataFrame({"date": ["2026-11-10", "2026-11-11"],
+                                 "turnover": [float("inf"), 0.25]})
+
+    class _AllInfAK:
+        @staticmethod
+        def stock_zh_a_daily(symbol, start_date, end_date, adjust):
+            return pd.DataFrame({"date": ["2026-11-10"],
+                                 "turnover": [float("inf")]})
+
+    try:
+        # 非空缺列 → 源故障
+        K.ak = _MissingColAK
+        try:
+            K._turnover_sina("600001", d0, d1)
+            raise AssertionError("非空缺 turnover 列应抛源故障")
+        except EmptyDataError:
+            raise AssertionError("非空缺列不得判成健康无数据")
+        except RuntimeError:
+            pass
+        # 空表缺列 → 健康无数据
+        K.ak = _EmptyMissingColAK
+        try:
+            K._turnover_sina("600001", d0, d1)
+            raise AssertionError("空表应抛 EmptyDataError")
+        except EmptyDataError:
+            pass
+        # inf 与有限值混合 → 只保留有限值（inf 被过滤）
+        K.ak = _InfAK
+        got = K._turnover_sina("600001", d0, d1)
+        assert got == {"2026-11-11": 25.0}, got
+        # 全 inf → 零有限值 → 源故障
+        K.ak = _AllInfAK
+        try:
+            K._turnover_sina("600001", d0, d1)
+            raise AssertionError("全 inf 应抛源故障")
+        except EmptyDataError:
+            raise AssertionError("全 inf 不得判成健康无数据")
+        except RuntimeError:
+            pass
+    finally:
+        K.ak = keep_ak
+    print("PASS turnover sina schema/finite gaps")
 
 
 # ============================================================================
@@ -5498,6 +5583,76 @@ def test_cache_shard_generation_consistency():
     print("PASS cache shard generation consistency")
 
 
+def test_spot_save_failure_invalidates_commit():
+    """快照落盘失败必须使本次提交整体失效（复审#1 生产链）。
+
+    此前 fetch_spot 吞掉 save_spot 异常继续返回 df，pipeline 随后无条件
+    save_result，把新结果与旧/缺快照提交成「有效缓存」，下次运行静默复用。
+    现在：① save_spot 失败上抛（不再被吞，运行显式失败、保留上次好缓存）；
+    ② 残留孤儿分片使 cache_is_valid 拒绝命中（manifest 引用 spot_gen 但分片
+    缺失/错代）。穿过真实 fetch_spot → save_spot 链，非仅 load() 孤立断言。
+    """
+    import tempfile
+    from unittest import mock
+
+    import cache_store as CS
+    import datasources.spot as SP
+    import fstore
+
+    d = dt.date(2026, 12, 1)
+    real_write = fstore.write_pkl
+    big = pd.DataFrame({"code": [f"6000{i:02d}" for i in range(120)]})
+
+    def fail_spot(path, data):
+        if os.path.basename(path) == f"{d:%Y%m%d}.spot.pkl":
+            raise OSError("磁盘满（注入 .spot.pkl）")
+        return real_write(path, data)
+
+    def fail_main(path, data):
+        if os.path.basename(path) == f"{d:%Y%m%d}.pkl":
+            raise OSError("磁盘满（注入主文件）")
+        return real_write(path, data)
+
+    with tempfile.TemporaryDirectory() as td:
+        # 旧的有效缓存（已提交：old 结果 + old 快照）
+        CS.save_spot(td, d, pd.DataFrame({"code": ["600000"]}))
+        CS.save_result(td, d, [{"code": "600000", "marker": "old"}], [], [])
+        CS._MEMO.clear()
+        old = CS.load(td, d)
+        assert SP.cache_is_valid(old, d) and old.get("spot") is not None
+
+        # 场景A：.spot.pkl 写失败 → fetch_spot(force=True) 必须上抛，不得吞掉
+        with mock.patch.object(fstore, "write_pkl", side_effect=fail_spot), \
+             mock.patch.object(SP, "_spot_em_direct", return_value=big), \
+             mock.patch.object(SP, "_normalize_spot", side_effect=lambda x: x):
+            try:
+                SP.fetch_spot(d, cache_dir=td, force=True)
+                raise AssertionError("save_spot 失败必须上抛，不得被吞继续返回 df")
+            except OSError:
+                pass
+        CS._MEMO.clear()
+        # 旧提交点未被污染：仍是 old 结果 + old 快照且有效（refresh 失败保留好缓存）
+        got = CS.load(td, d)
+        assert got["results"][0]["marker"] == "old", got
+        assert got.get("spot") is not None and SP.cache_is_valid(got, d)
+
+        # 场景B：spot 分片写成功但主文件写失败 → 孤儿新分片 + 旧主文件。
+        # 下次运行 cache_is_valid 必须拒绝（spot_gen 指向已被覆盖的分片）。
+        with mock.patch.object(fstore, "write_pkl", side_effect=fail_main), \
+             mock.patch.object(SP, "_spot_em_direct", return_value=big), \
+             mock.patch.object(SP, "_normalize_spot", side_effect=lambda x: x):
+            try:
+                SP.fetch_spot(d, cache_dir=td, force=True)
+                raise AssertionError("save_spot 主文件写失败必须上抛")
+            except OSError:
+                pass
+        CS._MEMO.clear()
+        got = CS.load(td, d)
+        assert got.get("spot") is None, "错代分片必须拒收"
+        assert not SP.cache_is_valid(got, d), "manifest 引用缺失分片 → 不得判有效命中"
+    print("PASS spot save failure invalidates commit")
+
+
 def test_work_env_outdir_full_tree():
     """work.py + WSD_OUT_DIR 必须整树下发（复审#2）。
 
@@ -5589,6 +5744,94 @@ def test_vane_pool_parse_failure_is_not_empty_pool():
         (VS.pool_raw, VS.parse_pool, VS.trade_calendar, VS.pool_status,
          VS._window_days) = keep
     print("PASS vane pool parse failure is not empty pool")
+
+
+def test_pool_raw_positive_tc_empty_is_failure():
+    """历史 pool=[]/不足 但 tc>0 = 取数失败，不是合法空池（复审#5）。
+
+    此前重试+存档合并后仍 0/tc 只打印告警、返回 [] 且 status=ok → 历史日进
+    empty_pool_days、板数低估、台账永久漏记。现在 tc>0 且不足 → None+error
+    （screen 计 fail_days 放弃）；只有 tc==0 才是合法空池；盘中预览 partial 照常。
+    """
+    import shutil
+    import tempfile
+
+    import datasources.pools as P
+    import vane.screen as VS
+
+    def row(c, lb=1):
+        return {"c": c, "n": "票" + c[-2:], "p": 12340, "zdp": 9.97,
+                "amount": 8e7, "hs": 500.0, "lbc": lb, "fbt": 93100,
+                "fund": 1.6e8, "hybk": "测试业", "ltsz": 5e9}
+
+    tmp = tempfile.mkdtemp()
+    keepP = (P.POOL_ARCHIVE, P._http_get_json, P._is_intraday)
+    P.POOL_ARCHIVE = os.path.join(tmp, "pools")
+    P._is_intraday = lambda date: False
+    try:
+        # ① 历史 0/tc → None + error（不是合法空池）
+        P._http_get_json = lambda *a, **k: {"pool": [], "tc": 3}
+        P._POOL_MEMO.clear(); P._POOL_STATUS.clear()
+        assert P.pool_raw("zt", "20261110") is None
+        assert P.pool_status("zt", "20261110") == "error"
+        # ② 历史 partial 1/3（重取仍不足）→ None + error
+        P._http_get_json = lambda *a, **k: {"pool": [row("600001")], "tc": 3}
+        P._POOL_MEMO.clear(); P._POOL_STATUS.clear()
+        assert P.pool_raw("zt", "20261111") is None
+        assert P.pool_status("zt", "20261111") == "error"
+        # ③ tc==0 → 合法空池 [] + ok
+        P._http_get_json = lambda *a, **k: {"pool": [], "tc": 0}
+        P._POOL_MEMO.clear(); P._POOL_STATUS.clear()
+        assert P.pool_raw("zb", "20261112") == []
+        assert P.pool_status("zb", "20261112") == "ok"
+        # ④ 盘中预览 partial 1/3 → 照常返回（不追完整、不判失败）
+        P._is_intraday = lambda date: True
+        P._http_get_json = lambda *a, **k: {"pool": [row("600001")], "tc": 3}
+        P._POOL_MEMO.clear(); P._POOL_STATUS.clear()
+        got = P.pool_raw("zt", "20261125")
+        assert got is not None and len(got) == 1, got
+    finally:
+        P.POOL_ARCHIVE, P._http_get_json, P._is_intraday = keepP
+        P._POOL_MEMO.clear(); P._POOL_STATUS.clear()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # ⑤ 穿过真实 screen.build_rows：历史 0/tc 日进 fail_days（非 empty_pool_days）
+    dates = [dt.date(2026, 11, x) for x in range(9, 14)]
+    iso = [d.isoformat() for d in dates]
+    today = dates[-1]
+    bad_iso, bad_ymd = iso[1], iso[1].replace("-", "")
+    tmp2 = tempfile.mkdtemp()
+    keepP2 = (P.POOL_ARCHIVE, P._http_get_json, P._is_intraday)
+    keepV = (VS.pool_raw, VS.parse_pool, VS.trade_calendar, VS.pool_status,
+             VS._window_days)
+    P.POOL_ARCHIVE = os.path.join(tmp2, "pools")
+    P._is_intraday = lambda date: False
+
+    def fake(url, params, referer, timeout=6, retries=None, fresh=False):
+        if params["date"] == bad_ymd:
+            return {"pool": [], "tc": 3}
+        return {"pool": [row("600001", 1)], "tc": 1}
+
+    P._http_get_json = fake
+    P._POOL_MEMO.clear(); P._POOL_STATUS.clear()
+    VS.pool_raw = P.pool_raw
+    VS.pool_status = P.pool_status
+    VS.parse_pool = data_source.parse_pool
+    VS._window_days = lambda td, w=20: (dates, True)
+    VS.trade_calendar = lambda: dates
+    try:
+        built = VS.build_rows(today)
+        assert built.get("error"), built
+        assert bad_iso in built["fail_days"], built
+        assert bad_iso in built["miss_days"], built
+        assert bad_iso not in built["empty_pool_days"], built
+    finally:
+        P.POOL_ARCHIVE, P._http_get_json, P._is_intraday = keepP2
+        (VS.pool_raw, VS.parse_pool, VS.trade_calendar, VS.pool_status,
+         VS._window_days) = keepV
+        P._POOL_MEMO.clear(); P._POOL_STATUS.clear()
+        shutil.rmtree(tmp2, ignore_errors=True)
+    print("PASS pool raw positive tc empty is failure")
 
 
 def test_http_fresh_drops_pool_on_all_paths():
@@ -5729,6 +5972,119 @@ def test_sync_status_structured_failure():
         for line in body.splitlines():
             assert _ts.disp_width(line) <= 100, line
     print("PASS sync status structured failure")
+
+
+def test_ziyang_auction_degraded_sync_status():
+    """紫阳捕获式降级 / 竞价空日历必须记 ok:false（复审#5 生产链）。
+
+    此前 ziyang.daily_sync 把画像/THS/特征/军团/核验异常捕获后只打印，返回
+    普通 str；auction 空日历也返回普通 str → pipeline 兜底 ok:true，
+    sync_status.json/主报告分不清「正常完成」与「带降级/未采集完成」。
+    现在两者返回 SyncMsg(ok=False)，穿过真实 pipeline.sync_bypass_modules。
+    """
+    import contextlib
+    import tempfile
+    from unittest import mock
+
+    import auction
+    import data_source as DS
+    import pipeline as PL
+    import ziyang
+    import ziyang.config as ZC
+    import ziyang.fusion as ZF
+    import ziyang.ledger as ZL
+    import ziyang.legion as ZG
+    import ziyang.profile as ZP
+    import ziyang.screen as ZS
+    import ziyang.seatdata as ZD
+    import ziyang.themed as ZT
+    from syncmsg import SyncMsg
+
+    d = dt.date(2026, 12, 1)
+
+    # ① 竞价空日历：直接调用 → 结构化失败（此前普通 str 被记 ok:true）
+    m1 = auction.daily_sync(d, calendar=[])
+    assert isinstance(m1, SyncMsg) and m1.ok is False, m1
+    assert m1.error, m1
+
+    fixed_now = dt.datetime(2026, 12, 1, 16, 0)
+    keep_mods = PL._BYPASS_MODULES
+    with tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as es:
+        for mod, name, val in (
+            (ZD, "last_trade_date", d), (ZD, "now_cn", fixed_now),
+            (ZD, "update_seat_trades", []), (ZD, "fetch_snapshot_any", {}),
+            (ZD, "load_bars_cache", {}), (ZD, "float_shares_map", {}),
+            (ZD, "industry_map", {}), (ZP, "build_profile", {"eve": {}}),
+            (ZS, "predict", {"trade_date": d, "predictions": [], "all": []}),
+            (ZL, "register", "登记0只"), (ZG, "daily_tick", "军团正常"),
+        ):
+            es.enter_context(mock.patch.object(mod, name, return_value=val))
+        for mod, name in ((ZD, "save_bars_cache"), (ZD, "snapshot_ths_pool"),
+                          (ZT, "build_features"), (ZF, "ensure_partner_trades")):
+            es.enter_context(mock.patch.object(mod, name, return_value=None))
+        es.enter_context(mock.patch.object(
+            ZL, "verify", side_effect=RuntimeError("核验源不可达")))
+        es.enter_context(mock.patch.object(DS, "trade_calendar", return_value=[]))
+        es.enter_context(mock.patch.object(ZC, "DATA_DIR", td))
+
+        # ② 紫阳：核验抛错被捕获 → 带降级完成 → SyncMsg(ok=False)
+        m2 = ziyang.daily_sync(d)
+        assert isinstance(m2, SyncMsg) and m2.ok is False, m2
+        assert "核验失败" in (m2.error or ""), m2.error
+
+        # ③ 穿过真实 pipeline.sync_bypass_modules → sync_status.json ok:false
+        PL._BYPASS_MODULES = (("紫阳", "ziyang", False),
+                              ("竞价采集", "auction", True))
+        try:
+            PL.sync_bypass_modules(d, calendar=None, out_dir=td)
+        finally:
+            PL._BYPASS_MODULES = keep_mods
+        with open(os.path.join(td, "sync_status.json"), encoding="utf-8") as f:
+            st = json.load(f)
+        assert st["modules"]["ziyang"]["ok"] is False, st
+        assert st["modules"]["auction"]["ok"] is False, st
+    print("PASS ziyang/auction degraded sync status")
+
+
+def test_run_daily_batch_aggregates_exit_code():
+    """run_daily.bat 必须汇总三步退出码（复审#7 真实批处理入口）。
+
+    此前顺序执行 main/calibrate/research 无 errorlevel 检查，只要最后一步成功
+    整个计划任务就以 0 结束 —— main.py 报告写失败的非零退出被掩盖。现在任一
+    步非零即 exit /b 非零。用真实 batch 文本、仅把三步 python 调用换成退出码
+    桩（cmd /c exit N），穿过 cmd.exe 验证汇总逻辑（非 Windows 跳过）。
+    """
+    import subprocess
+    import tempfile
+    if os.name != "nt":
+        print("SKIP run_daily batch exit code (非 Windows)")
+        return
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, "run_daily.bat"), encoding="utf-8") as f:
+        real = f.read()
+    steps = {
+        "main": '"%PY%" main.py >> "%WSD_OUT_DIR%\\auto.log" 2>&1',
+        "cal": '"%PY%" calibrate.py >> "%WSD_OUT_DIR%\\auto.log" 2>&1',
+        "res": '"%PY%" research_scan.py --update >> "%WSD_OUT_DIR%\\auto.log" 2>&1',
+    }
+    for c1, c2, c3, want in ((1, 0, 0, 1), (0, 1, 0, 1), (0, 0, 1, 1),
+                             (0, 0, 0, 0), (1, 1, 1, 1)):
+        txt = real
+        for key, code in (("main", c1), ("cal", c2), ("res", c3)):
+            assert steps[key] in txt, f"batch 步骤行变了，测试需同步: {key}"
+            txt = txt.replace(
+                steps[key],
+                f'cmd /c exit {code} >> "%WSD_OUT_DIR%\\auto.log" 2>&1')
+        with tempfile.TemporaryDirectory() as td:
+            bat = os.path.join(td, "run_daily_stub.bat")
+            with open(bat, "w", encoding="utf-8") as f:
+                f.write(txt)
+            env = dict(os.environ, WSD_OUT_DIR=os.path.join(td, "out"))
+            r = subprocess.run(["cmd", "/c", bat], check=False, env=env,
+                               capture_output=True)
+            assert r.returncode == want, (c1, c2, c3, r.returncode,
+                                          r.stdout, r.stderr)
+    print("PASS run_daily batch aggregates exit code")
 
 
 def test_prune_spares_fresh_tmp():
@@ -6105,6 +6461,50 @@ def test_ziyang_bars_cache_seat_independent():
     print("PASS ziyang bars cache seat independent")
 
 
+def test_ziyang_submodule_paths_rebind_on_outdir():
+    """ziyang 子模块导入期路径随 --out 下发重绑（复审#7）。
+
+    scorer.MODEL_DIR / seatdata._SNAPSHOT_CSV / poolmodel.POOL_MODEL_JSON 等在
+    各自 import 时按当时 C.DATA_DIR 算定。若子模块先于 outdir.configure 被导入，
+    此前 set_out_dir 只重绑 config 自身常量，子模块仍读写旧输出树（模型/快照/
+    日历/THS 池落进默认 out）。现在 config._bind_paths 经 sys.modules 调用各子
+    模块 _rebind_paths，穿过真实 outdir.configure 下发链后全部跟随新根；席位
+    切换（use_seat）走同一 _bind_paths，子模块路径亦跟随新席位。
+    """
+    import tempfile
+
+    import outdir as OD
+    import ziyang.config as ZC
+    import ziyang.poolmodel as ZPM
+    import ziyang.scorer as ZSC
+    import ziyang.seatdata as ZSD
+
+    prev_override, prev_eff = OD._override, OD.current()
+    with tempfile.TemporaryDirectory() as td:
+        try:
+            OD.configure(td)
+            root = os.path.abspath(td)
+            assert os.path.abspath(ZC.DATA_DIR).startswith(root), ZC.DATA_DIR
+            # 子模块导入期常量必须一并跟随（复审#7 修复点）
+            for p in (ZSC.MODEL_DIR, ZSC.MODEL_JSON, ZSC.MODEL_PREV_JSON,
+                      ZSC.MODEL_XGB_JSON, ZSC.ISO_JSON,
+                      ZSD._SNAPSHOT_CSV, ZSD._TRADE_CAL_CSV, ZSD._THS_POOL_DIR,
+                      ZPM.POOL_MODEL_JSON, ZPM.SR_MODEL_JSON):
+                assert os.path.abspath(p).startswith(root), p
+            # 席位切换走同一 _bind_paths：切到 kyxadj 后子模块路径跟随新席位
+            ZC.use_seat("kyxadj")
+            assert "kaiyuan" in ZC.DATA_DIR, ZC.DATA_DIR
+            seat_root = os.path.abspath(ZC.DATA_DIR)
+            assert os.path.abspath(ZSC.MODEL_DIR).startswith(seat_root), ZSC.MODEL_DIR
+            assert os.path.abspath(ZSD._SNAPSHOT_CSV).startswith(seat_root), ZSD._SNAPSHOT_CSV
+            assert os.path.abspath(ZPM.POOL_MODEL_JSON).startswith(seat_root), ZPM.POOL_MODEL_JSON
+        finally:
+            ZC.use_seat("ziyang")
+            OD.configure(prev_eff)
+            OD._override = prev_override
+    print("PASS ziyang submodule paths rebind on outdir")
+
+
 if __name__ == "__main__":
     # ── 运行目录隔离（全程有效，2026-12-02 复审 B-1）──────────────────────
     # 脚本入口此前只重定向了 TURNOVER_DIR 与 POOL_ARCHIVE，**漏了台账与状态
@@ -6207,6 +6607,7 @@ if __name__ == "__main__":
     test_vane_turnover_breaker_granularity()
     test_fetch_turnover_mixed_source_failure_propagates()
     test_turnover_format_drift_counts_as_source_failure()
+    test_turnover_sina_schema_and_finite_gaps()
     test_trade_rules()
     test_mood_stages()
     test_concept_boards_parse()
@@ -6226,10 +6627,14 @@ if __name__ == "__main__":
     test_ziyang_limit_thresholds_single_source()
     test_research_scan_universe_records()
     test_cache_shard_generation_consistency()
+    test_spot_save_failure_invalidates_commit()
     test_work_env_outdir_full_tree()
     test_vane_pool_parse_failure_is_not_empty_pool()
+    test_pool_raw_positive_tc_empty_is_failure()
     test_http_fresh_drops_pool_on_all_paths()
     test_sync_status_structured_failure()
+    test_ziyang_auction_degraded_sync_status()
+    test_run_daily_batch_aggregates_exit_code()
     test_prune_spares_fresh_tmp()
     test_report_write_failure_propagates()
     test_research_scan_env_outdir()
@@ -6237,4 +6642,5 @@ if __name__ == "__main__":
     test_ziyang_ledger_backend_stratified()
     test_ziyang_ensure_model_refuses_unusable_xgb_fallback()
     test_ziyang_bars_cache_seat_independent()
+    test_ziyang_submodule_paths_rebind_on_outdir()
     print("\n全部离线测试通过")

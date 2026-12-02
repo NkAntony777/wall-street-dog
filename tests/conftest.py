@@ -84,5 +84,11 @@ def _redirect_runtime_dirs(tmp_path, monkeypatch):
     try:
         yield
     finally:
+        # 还原顺序（复审#9）：先 configure(prev_eff) 把各目标模块路径下发回
+        # 测试前的生效目录，**再**把 _override 复位为测试前的原值。此前顺序
+        # 颠倒（先 _override=prev_override 再 configure(...)）：configure 内部
+        # 会 `_override = out_dir or None`，当 prev_override 为 None 时走
+        # configure(prev_eff) 分支 → _override 被重置成 prev_eff 而非 None，
+        # 进程级「未下发」纯净态再也回不去（后续 resolve 语义被永久改写）。
+        outdir.configure(prev_eff)
         outdir._override = prev_override
-        outdir.configure(prev_override if prev_override else prev_eff)

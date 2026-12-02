@@ -35,6 +35,17 @@ SR_MODEL_JSON = os.path.join(C.DATA_DIR, "model", "success_rate.json")
 _MB = C.MAIN_BOARD_PREFIXES   # 主板口径（包内单一源，此前 4 处手抄）
 
 
+def _rebind_paths() -> None:
+    """随 config.set_out_dir/use_seat 重绑本模块导入期路径常量（复审#7）。
+
+    两个模型件路径在 import 时按当时 C.DATA_DIR 算定；先于 --out 下发被导入时
+    不重绑会读写旧输出树。由 config._bind_paths 调用（只重绑已导入者）。
+    """
+    global POOL_MODEL_JSON, SR_MODEL_JSON
+    POOL_MODEL_JSON = os.path.join(C.DATA_DIR, "model", "pool_model.json")
+    SR_MODEL_JSON = os.path.join(C.DATA_DIR, "model", "success_rate.json")
+
+
 # ================================================================ 共享工具
 def _load_stocks(bars_cache: dict) -> dict:
     """bars_cache → 训练用数组包（与 scorer._stock_arrays 同口径）。"""

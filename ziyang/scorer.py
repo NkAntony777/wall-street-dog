@@ -37,6 +37,21 @@ MODEL_PREV_JSON = os.path.join(MODEL_DIR, "model_prev.json")   # 上一次重训
 MODEL_XGB_JSON = os.path.join(MODEL_DIR, "model_xgb.json")     # v2.7 xgb booster 存档（与 model.json 元数据成对）
 ISO_JSON = os.path.join(MODEL_DIR, "iso.json")                 # v3.1 校准层断点（isotonic X/Y thresholds）
 
+
+def _rebind_paths() -> None:
+    """随 config.set_out_dir/use_seat 重绑本模块导入期路径常量（复审#7）。
+
+    这些常量在 import 时按当时的 C.DATA_DIR 算定；若本模块先于 --out 下发被
+    导入（研究脚本/测试/主流程提前 import），不重绑就会把模型/校准件读写到旧
+    输出树。由 config._bind_paths 在席位切换/--out 下发时调用（只重绑已导入者）。
+    """
+    global MODEL_DIR, MODEL_JSON, MODEL_PREV_JSON, MODEL_XGB_JSON, ISO_JSON
+    MODEL_DIR = os.path.join(C.DATA_DIR, "model")
+    MODEL_JSON = os.path.join(MODEL_DIR, "model.json")
+    MODEL_PREV_JSON = os.path.join(MODEL_DIR, "model_prev.json")
+    MODEL_XGB_JSON = os.path.join(MODEL_DIR, "model_xgb.json")
+    ISO_JSON = os.path.join(MODEL_DIR, "iso.json")
+
 # 15 特征（v2.1 = e2 的 14 维 + it_ztc_pct）
 # it_ztc_pct=(当日涨停触及家数/50)×rank(个股pct)：deep3 特征席唯一过 CI 的增量
 # （recall@3 0.0654→0.0702，6/6 月不劣，系数 6/6 月为负=高潮日绕开高位强票）。

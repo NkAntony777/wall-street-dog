@@ -238,6 +238,14 @@ def cache_is_valid(cache: dict, trade_date: dt.date) -> bool:
         return False
     if float(cache.get("ts", 0) or 0) <= 0:
         return False
+    # manifest 引用了分片代际却无对应分片 → 不完整缓存，不得放行命中（复审#1）：
+    # save_spot 失败/两次写中断会留下「主文件记 spot_gen/bars_gen，但分片缺失
+    # 或错代」的半成品；load() 只丢弃错代分片，若此处仍判有效，下次运行会直接
+    # 命中缺快照/缺日K 的缓存。历史「纯结果无快照」缓存无 spot_gen，不在此列。
+    if cache.get("spot_gen") and cache.get("spot") is None:
+        return False
+    if cache.get("bars_gen") and cache.get("bars") is None:
+        return False
     return not cache_store.is_intraday_cache(cache, trade_date)
 
 
@@ -277,6 +285,7 @@ def fetch_spot(trade_date: Optional[dt.date] = None,
         ("新浪直连", _spot_sina),
     )
     last_err = None
+    got = None
     for label, fn in sources:
         try:
             df = _normalize_spot(fn())
@@ -284,15 +293,20 @@ def fetch_spot(trade_date: Optional[dt.date] = None,
                 partial = bool(df.attrs.get("partial"))
                 print(f"  [数据源] 快照来自: {label}（{len(df)} 条）"
                       + ("［轻微缺行：本次使用、不落缓存，下次运行重拉］" if partial else ""))
-                if trade_date and cache_dir and not partial:
-                    try:
-                        cache_store.save_spot(cache_dir, trade_date, df)
-                        print(f"  [缓存] 快照已存入滚动缓存: {trade_date}")
-                    except Exception as e:
-                        print(f"  [提示] 快照缓存保存失败（不影响本次运行）: {e}")
-                return df
+                got = (df, partial)
+                break
         except Exception as e:
             last_err = e
             print(f"  [尝试] {label} 失败: {e}")
-    print(f"  [错误] 两个快照源均不可用，最后错误: {last_err}")
-    return None
+    if got is None:
+        print(f"  [错误] 两个快照源均不可用，最后错误: {last_err}")
+        return None
+    df, partial = got
+    if trade_date and cache_dir and not partial:
+        # 快照落盘失败必须上抛（复审#1）：此前吞掉异常继续返回 df，pipeline
+        # 随后无条件 save_result，会把新结果与旧/缺快照提交成「有效缓存」，
+        # 下次运行静默复用不一致数据。落盘失败＝本次快照提交整体失效，让运行
+        # 显式失败（保留上一次已提交的好缓存），而非带病继续。
+        cache_store.save_spot(cache_dir, trade_date, df)
+        print(f"  [缓存] 快照已存入滚动缓存: {trade_date}")
+    return df

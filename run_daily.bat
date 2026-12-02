@@ -21,7 +21,14 @@ if exist "%WSD_OUT_DIR%\auto.log" (
   for %%F in ("%WSD_OUT_DIR%\auto.log") do if %%~zF gtr 1048576 move /y "%WSD_OUT_DIR%\auto.log" "%WSD_OUT_DIR%\auto.log.old"
 )
 rem 每日收盘自动复盘 + 增量校准 + 研究缓存滚动（计划任务一键注册见 setup_task.bat）
+rem 退出码汇总（复审#7）：此前顺序执行三步、无 errorlevel 检查，只要最后一步
+rem 成功整个计划任务就以 0 结束 —— main.py 报告写失败的非零退出被掩盖。现在
+rem 任一步非零即把 RC 置 1，末尾 exit /b %RC%（三步仍都跑，失败不互相阻断）。
+set "RC=0"
 "%PY%" main.py >> "%WSD_OUT_DIR%\auto.log" 2>&1
+if errorlevel 1 set "RC=1"
 "%PY%" calibrate.py >> "%WSD_OUT_DIR%\auto.log" 2>&1
+if errorlevel 1 set "RC=1"
 "%PY%" research_scan.py --update >> "%WSD_OUT_DIR%\auto.log" 2>&1
-endlocal
+if errorlevel 1 set "RC=1"
+endlocal & exit /b %RC%

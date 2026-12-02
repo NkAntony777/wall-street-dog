@@ -1082,6 +1082,18 @@ _THS_FIELDS = ("199112,10,9001,330323,330324,330325,9002,330329,"
                "133971,133970,1968584,3475914,9003,9004")
 
 
+def _rebind_paths() -> None:
+    """随 config.set_out_dir/use_seat 重绑本模块导入期路径常量（复审#7）。
+
+    快照缓存/交易日历/THS 池目录在 import 时按当时 C.DATA_DIR 算定；先于 --out
+    下发被导入时不重绑会读写旧输出树。由 config._bind_paths 调用（只重绑已导入者）。
+    """
+    global _SNAPSHOT_CSV, _TRADE_CAL_CSV, _THS_POOL_DIR
+    _SNAPSHOT_CSV = os.path.join(C.DATA_DIR, "snapshot_cache.csv")
+    _TRADE_CAL_CSV = os.path.join(C.DATA_DIR, "trade_calendar.csv")
+    _THS_POOL_DIR = os.path.join(C.DATA_DIR, "ths_pool")
+
+
 def snapshot_ths_pool(trade_date: dt.date | None = None) -> str | None:
     """同花顺涨停揭秘池每日快照（题材标签/板型/封单额）。
 
